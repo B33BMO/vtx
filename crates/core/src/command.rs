@@ -1,0 +1,588 @@
+//! tmux-compatible command language.
+//!
+//! One parser shared by every way of issuing a command: the `prefix + :`
+//! prompt, key bindings, `vtx <command>` from a shell, and tmux.conf import.
+//! Command names, aliases, and flags follow tmux so existing muscle memory
+//! and scripts carry over.
+//!
+//! A command line is split into tokens (shell-like quoting), then into a
+//! list of commands at `;` separators, and each command's argv is parsed
+//! into a [`Command`].
+
+use crate::ipc::{Direction, LayoutPreset};
+
+/// Split a command line into argv lists, one per `;`-separated command.
+///
+/// Quoting follows tmux/sh closely enough for config files and prompts:
+/// `'single'` is literal, `"double"` honours `\` escapes, a bare `\` escapes
+/// the next character, and an unquoted `#` at the start of a token begins a
+/// comment. An unquoted `;` at the end of a token (or `\;` on its own, as
+/// written in tmux.conf bindings) separates commands.
+pub fn tokenize(line: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut argv: Vec<String> = Vec::new();
+    let mut tok = String::new();
+    let mut in_tok = false; // distinguishes "" (empty token) from no token
+    let mut chars = line.chars().peekable();
+
+    fn end_command(argv: &mut Vec<String>, commands: &mut Vec<Vec<String>>) {
+        if !argv.is_empty() {
+            commands.push(std::mem::take(argv));
+        }
+    }
+
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' => {
+                if in_tok {
+                    argv.push(std::mem::take(&mut tok));
+                    in_tok = false;
+                }
+            }
+            '#' if !in_tok => break,
+            '\'' => {
+                in_tok = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(ch) => tok.push(ch),
+                        None => return Err("unterminated single quote".into()),
+                    }
+                }
+            }
+            '"' => {
+                in_tok = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(ch) => tok.push(ch),
+                            None => return Err("unterminated double quote".into()),
+                        },
+                        Some(ch) => tok.push(ch),
+                        None => return Err("unterminated double quote".into()),
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                // `\;` standing alone is tmux.conf's way of writing a separator
+                // that survives to the bound command.
+                Some(';') if !in_tok && matches!(chars.peek(), None | Some(' ' | '\t')) => {
+                    end_command(&mut argv, &mut commands);
+                }
+                Some(ch) => {
+                    in_tok = true;
+                    tok.push(ch);
+                }
+                None => {
+                    in_tok = true;
+                    tok.push('\\');
+                }
+            },
+            ';' if matches!(chars.peek(), None | Some(' ' | '\t' | '\n')) => {
+                if in_tok {
+                    argv.push(std::mem::take(&mut tok));
+                    in_tok = false;
+                }
+                end_command(&mut argv, &mut commands);
+            }
+            _ => {
+                in_tok = true;
+                tok.push(c);
+            }
+        }
+    }
+    if in_tok {
+        argv.push(tok);
+    }
+    end_command(&mut argv, &mut commands);
+    Ok(commands)
+}
+
+/// Quote `arg` so [`tokenize`] reads it back as a single token. A bare `;`
+/// is left alone so it still separates commands.
+pub fn quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:%@+=,^~{}[]!$".contains(c));
+    if plain || arg == ";" {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
+}
+
+/// Parsed flags and positional arguments, getopt-style.
+#[derive(Debug, Default)]
+struct Args {
+    flags: Vec<char>,
+    values: Vec<(char, String)>,
+    positional: Vec<String>,
+}
+
+impl Args {
+    /// `bools` are flags that take no value; `valued` take one (`-c dir` or
+    /// `-cdir`). Boolean flags may be combined (`-dh`). Flags end at the
+    /// first positional argument or `--`.
+    fn parse(argv: &[String], bools: &str, valued: &str) -> Result<Self, String> {
+        let mut out = Args::default();
+        let mut i = 0;
+        while i < argv.len() {
+            let a = &argv[i];
+            if a == "--" {
+                i += 1;
+                break;
+            }
+            if !a.starts_with('-') || a.len() < 2 {
+                break;
+            }
+            for (pos, f) in a[1..].char_indices() {
+                if bools.contains(f) {
+                    out.flags.push(f);
+                } else if valued.contains(f) {
+                    let rest = &a[1 + pos + f.len_utf8()..];
+                    let value = if !rest.is_empty() {
+                        rest.to_string()
+                    } else {
+                        i += 1;
+                        argv.get(i).cloned().ok_or_else(|| format!("-{f} needs an argument"))?
+                    };
+                    out.values.push((f, value));
+                    break;
+                } else {
+                    return Err(format!("unknown flag -{f}"));
+                }
+            }
+            i += 1;
+        }
+        out.positional = argv[i..].to_vec();
+        Ok(out)
+    }
+
+    fn has(&self, f: char) -> bool {
+        self.flags.contains(&f)
+    }
+
+    fn value(&self, f: char) -> Option<String> {
+        self.values.iter().rev().find(|(k, _)| *k == f).map(|(_, v)| v.clone())
+    }
+
+    fn direction(&self) -> Option<Direction> {
+        // Last one given wins, like tmux.
+        self.flags.iter().rev().find_map(|f| match f {
+            'L' => Some(Direction::Left),
+            'R' => Some(Direction::Right),
+            'U' => Some(Direction::Up),
+            'D' => Some(Direction::Down),
+            _ => None,
+        })
+    }
+
+    /// Positional args joined back into one string (for a shell command or
+    /// a message), or None if there were none.
+    fn rest(&self) -> Option<String> {
+        if self.positional.is_empty() {
+            None
+        } else {
+            Some(self.positional.join(" "))
+        }
+    }
+}
+
+/// A single parsed command. `target` fields hold an unresolved tmux target
+/// (`session:window.pane`, `%pane-id`, `$session-id`); the server resolves
+/// them against its state.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    SplitWindow { horizontal: bool, detached: bool, cwd: Option<String>, command: Option<String>, target: Option<String> },
+    NewWindow { name: Option<String>, detached: bool, cwd: Option<String>, command: Option<String> },
+    KillPane { target: Option<String> },
+    KillWindow { target: Option<String> },
+    KillSession { target: Option<String> },
+    KillServer,
+    SelectPane { dir: Option<Direction>, last: bool, target: Option<String> },
+    SelectWindow { target: Option<String>, next: bool, previous: bool, last: bool },
+    NextWindow,
+    PreviousWindow,
+    LastWindow,
+    RenameWindow { target: Option<String>, name: String },
+    RenameSession { target: Option<String>, name: String },
+    ResizePane { target: Option<String>, dir: Option<Direction>, amount: u16, zoom: bool },
+    SwapPane { dir: Direction },
+    SelectLayout { preset: Option<LayoutPreset>, next: bool },
+    SendKeys { target: Option<String>, literal: bool, keys: Vec<String> },
+    DisplayMessage { target: Option<String>, print: bool, message: String },
+    RunShell { command: String, background: bool },
+    SourceFile { path: Option<String> },
+    RespawnPane { target: Option<String> },
+    DisplayPopup { command: Option<String>, close: bool },
+    ListSessions,
+    ListWindows { target: Option<String> },
+    ListPanes { target: Option<String> },
+    ListCommands,
+    // vtx extensions
+    Widget { kind: String },
+    SetTheme { name: String },
+    // Client-side: handled by the attached client, not the server.
+    DetachClient,
+    CopyMode,
+    CommandPrompt { prompt: Option<String>, initial: Option<String>, template: Option<String> },
+    FindPrompt,
+    ShowSettings,
+}
+
+impl Command {
+    /// Commands the attached client handles itself (they act on the client's
+    /// UI, not on server state).
+    pub fn is_client_side(&self) -> bool {
+        matches!(
+            self,
+            Command::DetachClient
+                | Command::CopyMode
+                | Command::CommandPrompt { .. }
+                | Command::FindPrompt
+                | Command::ShowSettings
+        )
+    }
+}
+
+/// Canonical command names with their tmux aliases, for `list-commands` and
+/// error messages.
+pub const COMMANDS: &[(&str, &[&str], &str)] = &[
+    ("command-prompt", &[], "[-p prompt] [-I initial] [template]"),
+    ("copy-mode", &[], ""),
+    ("detach-client", &["detach"], ""),
+    ("display-message", &["display"], "[-p] [-t target-pane] message"),
+    ("display-popup", &["popup"], "[-C] [command]"),
+    ("find", &["search"], ""),
+    ("kill-pane", &["killp"], "[-t target-pane]"),
+    ("kill-server", &[], ""),
+    ("kill-session", &[], "[-t target-session]"),
+    ("kill-window", &["killw"], "[-t target-window]"),
+    ("last-window", &["last"], ""),
+    ("list-commands", &["lscm"], ""),
+    ("list-panes", &["lsp"], "[-t target-window]"),
+    ("list-sessions", &["ls"], ""),
+    ("list-windows", &["lsw"], "[-t target-session]"),
+    ("new-window", &["neww"], "[-d] [-n name] [-c dir] [command]"),
+    ("next-layout", &["nextl"], ""),
+    ("next-window", &["next"], ""),
+    ("previous-window", &["prev"], ""),
+    ("rename-session", &["rename"], "[-t target-session] name"),
+    ("rename-window", &["renamew"], "[-t target-window] name"),
+    ("resize-pane", &["resizep"], "[-LRUDZ] [-t target-pane] [amount]"),
+    ("respawn-pane", &["respawnp"], "[-t target-pane]"),
+    ("run-shell", &["run"], "[-b] command"),
+    ("select-layout", &["selectl"], "[-n] [layout-name]"),
+    ("select-pane", &["selectp"], "[-LRUDl] [-t target-pane]"),
+    ("select-window", &["selectw"], "[-lnp] [-t target-window]"),
+    ("send-keys", &["send"], "[-l] [-t target-pane] key ..."),
+    ("set-theme", &[], "name"),
+    ("show-settings", &[], ""),
+    ("source-file", &["source"], "[path]"),
+    ("split-window", &["splitw"], "[-dhv] [-c dir] [-t target-pane] [command]"),
+    ("swap-pane", &["swapp"], "[-LRUD]"),
+    ("widget", &[], "cpu|mem|disk|net|sysinfo"),
+];
+
+fn canonical(name: &str) -> Option<&'static str> {
+    COMMANDS
+        .iter()
+        .find(|(n, aliases, _)| *n == name || aliases.contains(&name))
+        .map(|(n, _, _)| *n)
+}
+
+fn layout_by_name(name: &str) -> Option<LayoutPreset> {
+    Some(match name {
+        "even-horizontal" => LayoutPreset::EvenHorizontal,
+        "even-vertical" => LayoutPreset::EvenVertical,
+        "main-vertical" => LayoutPreset::MainVertical,
+        "main-horizontal" => LayoutPreset::MainHorizontal,
+        "tiled" => LayoutPreset::Tiled,
+        _ => return None,
+    })
+}
+
+/// Parse one command's argv.
+pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
+    let (name, rest) = argv.split_first().ok_or("empty command")?;
+    let cmd = canonical(name).ok_or_else(|| format!("unknown command: {name}"))?;
+    let p = |bools: &str, valued: &str| Args::parse(rest, bools, valued);
+    let need = |a: &Args, what: &str| a.rest().ok_or_else(|| format!("{cmd}: missing {what}"));
+
+    Ok(match cmd {
+        "split-window" => {
+            // -l/-p/-b/-f/-P/-F/-e are accepted for tmux.conf compatibility
+            // but sizing and placement aren't supported yet.
+            let a = p("dhvbfIPZ", "ctlpeF")?;
+            Command::SplitWindow {
+                horizontal: a.has('h'),
+                detached: a.has('d'),
+                cwd: a.value('c'),
+                command: a.rest(),
+                target: a.value('t'),
+            }
+        }
+        "new-window" => {
+            let a = p("adkPS", "cnteF")?;
+            Command::NewWindow { name: a.value('n'), detached: a.has('d'), cwd: a.value('c'), command: a.rest() }
+        }
+        "kill-pane" => Command::KillPane { target: p("a", "t")?.value('t') },
+        "kill-window" => Command::KillWindow { target: p("a", "t")?.value('t') },
+        "kill-session" => Command::KillSession { target: p("aC", "t")?.value('t') },
+        "kill-server" => Command::KillServer,
+        "select-pane" => {
+            let a = p("LRUDlZdeMm", "tT")?;
+            Command::SelectPane { dir: a.direction(), last: a.has('l'), target: a.value('t') }
+        }
+        "select-window" => {
+            let a = p("lnpT", "t")?;
+            Command::SelectWindow { target: a.value('t'), next: a.has('n'), previous: a.has('p'), last: a.has('l') }
+        }
+        "next-window" => Command::NextWindow,
+        "previous-window" => Command::PreviousWindow,
+        "last-window" => Command::LastWindow,
+        "rename-window" => {
+            let a = p("", "t")?;
+            Command::RenameWindow { name: need(&a, "name")?, target: a.value('t') }
+        }
+        "rename-session" => {
+            let a = p("", "t")?;
+            Command::RenameSession { name: need(&a, "name")?, target: a.value('t') }
+        }
+        "resize-pane" => {
+            let a = p("LRUDZM", "txy")?;
+            let amount = match a.positional.first() {
+                Some(n) => n.parse().map_err(|_| format!("resize-pane: bad amount: {n}"))?,
+                None => 1,
+            };
+            Command::ResizePane { target: a.value('t'), dir: a.direction(), amount, zoom: a.has('Z') }
+        }
+        "swap-pane" => {
+            let a = p("LRUDdZ", "st")?;
+            Command::SwapPane { dir: a.direction().ok_or("swap-pane: give a direction (-U/-D/-L/-R)")? }
+        }
+        "select-layout" => {
+            let a = p("nopE", "t")?;
+            let preset = match a.positional.first() {
+                Some(n) => Some(layout_by_name(n).ok_or_else(|| format!("unknown layout: {n}"))?),
+                None => None,
+            };
+            Command::SelectLayout { preset, next: a.has('n') || preset.is_none() }
+        }
+        "next-layout" => Command::SelectLayout { preset: None, next: true },
+        "send-keys" => {
+            let a = p("lRMHX", "tN")?;
+            Command::SendKeys { target: a.value('t'), literal: a.has('l'), keys: a.positional }
+        }
+        "display-message" => {
+            let a = p("pvaINl", "tcdF")?;
+            Command::DisplayMessage { target: a.value('t'), print: a.has('p'), message: a.rest().unwrap_or_default() }
+        }
+        "run-shell" => {
+            let a = p("bC", "dt")?;
+            Command::RunShell { command: need(&a, "command")?, background: a.has('b') }
+        }
+        "source-file" => Command::SourceFile { path: p("qnFv", "")?.rest() },
+        "respawn-pane" => Command::RespawnPane { target: p("k", "tce")?.value('t') },
+        "display-popup" => {
+            let a = p("CEB", "cdhwxytsbST")?;
+            Command::DisplayPopup { command: a.rest(), close: a.has('C') }
+        }
+        "list-sessions" => Command::ListSessions,
+        "list-windows" => Command::ListWindows { target: p("a", "tF")?.value('t') },
+        "list-panes" => Command::ListPanes { target: p("as", "tF")?.value('t') },
+        "list-commands" => Command::ListCommands,
+        "widget" => Command::Widget { kind: need(&p("", "")?, "widget kind")? },
+        "set-theme" => Command::SetTheme { name: need(&p("", "")?, "theme name")? },
+        "detach-client" => Command::DetachClient,
+        "copy-mode" => Command::CopyMode,
+        "command-prompt" => {
+            let a = p("1ikNTW", "Ipt")?;
+            Command::CommandPrompt { prompt: a.value('p'), initial: a.value('I'), template: a.rest() }
+        }
+        "find" => Command::FindPrompt,
+        "show-settings" => Command::ShowSettings,
+        other => unreachable!("command {other} listed but not parsed"),
+    })
+}
+
+/// Parse a full command line into its commands.
+pub fn parse(line: &str) -> Result<Vec<Command>, String> {
+    tokenize(line)?.iter().map(|argv| parse_argv(argv)).collect()
+}
+
+/// Translate a tmux key name (`Enter`, `C-c`, `M-x`, `Up`, `F5`) into the
+/// bytes a terminal sends. Anything not recognised as a key name is sent as
+/// literal text, like tmux.
+pub fn key_bytes(key: &str, app_cursor: bool) -> Vec<u8> {
+    let named: Option<&[u8]> = match key {
+        "Enter" | "C-m" => Some(b"\r"),
+        "Tab" | "C-i" => Some(b"\t"),
+        "BTab" => Some(b"\x1b[Z"),
+        "Space" => Some(b" "),
+        "Escape" | "C-[" => Some(b"\x1b"),
+        "BSpace" => Some(b"\x7f"),
+        "Home" => Some(b"\x1b[H"),
+        "End" => Some(b"\x1b[F"),
+        "IC" | "Insert" => Some(b"\x1b[2~"),
+        "DC" | "Delete" => Some(b"\x1b[3~"),
+        "PPage" | "PageUp" | "PgUp" => Some(b"\x1b[5~"),
+        "NPage" | "PageDown" | "PgDn" => Some(b"\x1b[6~"),
+        "F1" => Some(b"\x1bOP"),
+        "F2" => Some(b"\x1bOQ"),
+        "F3" => Some(b"\x1bOR"),
+        "F4" => Some(b"\x1bOS"),
+        "F5" => Some(b"\x1b[15~"),
+        "F6" => Some(b"\x1b[17~"),
+        "F7" => Some(b"\x1b[18~"),
+        "F8" => Some(b"\x1b[19~"),
+        "F9" => Some(b"\x1b[20~"),
+        "F10" => Some(b"\x1b[21~"),
+        "F11" => Some(b"\x1b[23~"),
+        "F12" => Some(b"\x1b[24~"),
+        _ => None,
+    };
+    if let Some(b) = named {
+        return b.to_vec();
+    }
+    let arrow = match key {
+        "Up" => Some('A'),
+        "Down" => Some('B'),
+        "Right" => Some('C'),
+        "Left" => Some('D'),
+        _ => None,
+    };
+    if let Some(a) = arrow {
+        return if app_cursor { format!("\x1bO{a}") } else { format!("\x1b[{a}") }.into_bytes();
+    }
+    // C-x / M-x for a single character x.
+    let mut chars = key.chars();
+    if let (Some(m), Some('-'), Some(c), None) = (chars.next(), chars.next(), chars.next(), chars.next()) {
+        match m {
+            'C' if c.is_ascii() => {
+                let b = match c.to_ascii_lowercase() {
+                    '@' | ' ' | '2' => 0,
+                    l @ 'a'..='z' => l as u8 - b'a' + 1,
+                    '[' | '3' => 0x1b,
+                    '\\' | '4' => 0x1c,
+                    ']' | '5' => 0x1d,
+                    '^' | '6' => 0x1e,
+                    '_' | '7' | '/' => 0x1f,
+                    '?' | '8' => 0x7f,
+                    _ => return key.as_bytes().to_vec(),
+                };
+                return vec![b];
+            }
+            'M' => {
+                let mut v = vec![0x1b];
+                let mut buf = [0u8; 4];
+                v.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                return v;
+            }
+            _ => {}
+        }
+    }
+    key.as_bytes().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn tokenize_quotes_escapes_and_comments() {
+        assert_eq!(
+            tokenize(r#"send-keys -t %1 'echo "hi"' "a \"b\"" c\ d # comment"#).unwrap(),
+            vec![s(&["send-keys", "-t", "%1", r#"echo "hi""#, r#"a "b""#, "c d"])]
+        );
+        assert_eq!(tokenize("rename-window ''").unwrap(), vec![s(&["rename-window", ""])]);
+        assert!(tokenize("display 'oops").is_err());
+    }
+
+    #[test]
+    fn tokenize_separators() {
+        let want = vec![s(&["split-window", "-h"]), s(&["select-pane", "-L"])];
+        assert_eq!(tokenize("split-window -h ; select-pane -L").unwrap(), want);
+        assert_eq!(tokenize("split-window -h; select-pane -L").unwrap(), want);
+        assert_eq!(tokenize(r"split-window -h \; select-pane -L").unwrap(), want);
+        // A ';' inside a word or quotes is literal.
+        assert_eq!(tokenize("send-keys 'a;b' c;d").unwrap(), vec![s(&["send-keys", "a;b", "c;d"])]);
+    }
+
+    #[test]
+    fn quote_round_trips() {
+        for arg in ["plain", "with space", "it's", "", "#{pane_current_path}", "a\"b"] {
+            let line = format!("display-message {}", quote(arg));
+            assert_eq!(tokenize(&line).unwrap()[0][1], arg, "arg {arg:?}");
+        }
+    }
+
+    #[test]
+    fn parse_split_window() {
+        assert_eq!(
+            parse("splitw -h -c '#{pane_current_path}' htop").unwrap(),
+            vec![Command::SplitWindow {
+                horizontal: true,
+                detached: false,
+                cwd: Some("#{pane_current_path}".into()),
+                command: Some("htop".into()),
+                target: None,
+            }]
+        );
+        // Combined flags and attached values.
+        match &parse("split-window -dhc/tmp").unwrap()[0] {
+            Command::SplitWindow { horizontal: true, detached: true, cwd: Some(c), .. } => assert_eq!(c, "/tmp"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_select_and_resize() {
+        assert_eq!(
+            parse("select-pane -L").unwrap()[0],
+            Command::SelectPane { dir: Some(Direction::Left), last: false, target: None }
+        );
+        assert_eq!(
+            parse("resizep -R 10").unwrap()[0],
+            Command::ResizePane { target: None, dir: Some(Direction::Right), amount: 10, zoom: false }
+        );
+        assert!(matches!(parse("resize-pane -Z").unwrap()[0], Command::ResizePane { zoom: true, .. }));
+        assert!(parse("resize-pane -L lots").is_err());
+    }
+
+    #[test]
+    fn parse_errors_are_helpful() {
+        assert_eq!(parse("frobnicate").unwrap_err(), "unknown command: frobnicate");
+        assert_eq!(parse("split-window -q").unwrap_err(), "unknown flag -q");
+        assert_eq!(parse("rename-window").unwrap_err(), "rename-window: missing name");
+        assert_eq!(parse("split-window -c").unwrap_err(), "-c needs an argument");
+    }
+
+    #[test]
+    fn every_listed_command_parses() {
+        for (name, _, _) in COMMANDS {
+            let line = match *name {
+                "rename-window" | "rename-session" | "run-shell" | "widget" | "set-theme" | "swap-pane" => continue,
+                n => n.to_string(),
+            };
+            parse(&line).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    #[test]
+    fn send_keys_key_names() {
+        assert_eq!(key_bytes("Enter", false), b"\r");
+        assert_eq!(key_bytes("C-c", false), [3]);
+        assert_eq!(key_bytes("M-x", false), b"\x1bx");
+        assert_eq!(key_bytes("Up", false), b"\x1b[A");
+        assert_eq!(key_bytes("Up", true), b"\x1bOA");
+        assert_eq!(key_bytes("ls -la", false), b"ls -la");
+        assert_eq!(key_bytes("C-", false), b"C-");
+    }
+}

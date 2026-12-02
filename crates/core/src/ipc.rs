@@ -29,7 +29,7 @@ pub struct SavedSession {
     pub saved_at: u64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Direction {
     Up,
     Down,
@@ -116,6 +116,8 @@ pub enum ClientMsg {
     ListThemes,
     /// Shut down the server.
     KillServer,
+    /// Run a tmux-style command line (`split-window -h ; select-pane -L`).
+    Command { line: String },
 }
 
 /// Preset layout arrangements that can be cycled through.
@@ -173,6 +175,9 @@ pub enum ServerMsg {
     ServerShutdown,
     /// Confirmation that a session was killed.
     SessionKilled { name: String },
+    /// Result of a `Command`: output lines (`list-windows`,
+    /// `display-message -p`) and/or an error.
+    CommandResult { output: Vec<String>, error: Option<String> },
 }
 
 /// A single styled segment of the status bar.

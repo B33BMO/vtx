@@ -21,7 +21,77 @@ enum InputAction {
     EnterSearchMode,
     SourceConfig,
     OpenSettings,
+    /// Open the command prompt in the status bar. On Enter the text (or
+    /// `template` with `%%` replaced by it) runs as a command.
+    Prompt { label: String, initial: String, template: Option<String> },
     None,
+}
+
+/// State of the `command-prompt` line in the status bar.
+struct PromptState {
+    label: String,
+    text: String,
+    template: Option<String>,
+    /// Index into the history while browsing it with Up/Down.
+    history_pos: Option<usize>,
+}
+
+impl PromptState {
+    fn status(&self, like: &StyledStatus) -> StyledStatus {
+        StyledStatus::simple(
+            &format!("{}{}_", self.label, self.text),
+            like.left.first().map(|s| s.fg).unwrap_or(like.bg),
+            like.bg,
+        )
+    }
+
+    /// The command line to run for the current text.
+    fn command_line(&self) -> String {
+        match &self.template {
+            None => self.text.clone(),
+            Some(t) => {
+                let q = vtx_core::command::quote(&self.text);
+                t.replace("'%%'", &q).replace("\"%%\"", &q).replace("%%", &q).replace("%1", &q)
+            }
+        }
+    }
+}
+
+/// Turn a command line into what the client should do: client-side commands
+/// (detach, copy mode, prompts) are handled locally, everything else goes to
+/// the server.
+fn command_action(line: &str) -> InputAction {
+    use vtx_core::command::Command;
+    match vtx_core::command::parse(line) {
+        Ok(mut cmds) if cmds.len() == 1 && cmds[0].is_client_side() => match cmds.remove(0) {
+            Command::DetachClient => InputAction::Detach,
+            Command::CopyMode => InputAction::EnterCopyMode,
+            Command::FindPrompt => InputAction::EnterSearchMode,
+            Command::ShowSettings => InputAction::OpenSettings,
+            Command::CommandPrompt { prompt, initial, template } => InputAction::Prompt {
+                label: prompt.map(|p| format!("({p}) ")).unwrap_or_else(|| ":".into()),
+                initial: initial.unwrap_or_default(),
+                template,
+            },
+            _ => InputAction::None,
+        },
+        // Server-side commands, and parse errors (the server reports those).
+        _ => InputAction::Send(ClientMsg::Command { line: line.to_string() }),
+    }
+}
+
+/// Redraw the last frame with `status` in place of the status bar.
+fn redraw_status(
+    renderer: &mut TtyRenderer,
+    last_frame: &Option<(Vec<vtx_core::ipc::PaneRender>, vtx_core::PaneId, Vec<(u16, u16, u16, bool)>, StyledStatus, u16)>,
+    status: impl FnOnce(&StyledStatus) -> StyledStatus,
+    prefix_active: bool,
+    selection: Option<&Selection>,
+) {
+    if let Some((panes, focused, borders, last_status, total_rows)) = last_frame {
+        let st = status(last_status);
+        let _ = renderer.render_frame(panes, *focused, borders, &st, *total_rows, prefix_active, selection);
+    }
 }
 
 /// Events from the blocking input reader thread.
@@ -103,6 +173,10 @@ impl VtxClient {
         // Search mode state
         let mut search_mode = false;
         let mut search_query = String::new();
+        let mut prompt: Option<PromptState> = None;
+        let mut prompt_history: Vec<String> = Vec::new();
+        // Command output or error shown in the status bar until the deadline.
+        let mut status_message: Option<(String, bool, std::time::Instant)> = None;
 
         // Mouse selection state
         let mut selection: Option<Selection> = None;
@@ -236,12 +310,29 @@ impl VtxClient {
 
         // Main loop — only uses cancel-safe channel receives
         loop {
+            let message_deadline = status_message.as_ref().map(|m| m.2);
             tokio::select! {
+                // Clear an expired status message and get a fresh frame.
+                _ = async move {
+                    match message_deadline {
+                        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    status_message = None;
+                    send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
+                }
+
                 // Server messages (from dedicated reader task)
                 result = server_msg_rx.recv() => {
                     match result {
                         Some(ServerMsg::Render { panes, focused, borders, status, total_rows }) => {
-                            let status_display = if search_mode {
+                            let status_display = if let Some(p) = &prompt {
+                                p.status(&status)
+                            } else if let Some((text, is_error, _)) = &status_message {
+                                let bg = if *is_error { (0xf7, 0x76, 0x8e) } else { (0xe0, 0xaf, 0x68) };
+                                StyledStatus::simple(&format!(" {text}"), (0x1a, 0x1b, 0x26), bg)
+                            } else if search_mode {
                                 StyledStatus::simple(
                                     &format!("search: {}_", search_query),
                                     status.left.first().map(|s| s.fg).unwrap_or(status.bg),
@@ -350,6 +441,19 @@ impl VtxClient {
                             info!("Config reloaded — prefix: ctrl-{new_prefix}");
                         }
                         Some(ServerMsg::Detached) => break,
+                        Some(ServerMsg::CommandResult { output, error }) => {
+                            let until = std::time::Instant::now() + Duration::from_secs(3);
+                            status_message = match error {
+                                Some(e) => Some((e, true, until)),
+                                None if !output.is_empty() => Some((output.join("  |  "), false, until)),
+                                None => None,
+                            };
+                            if let Some((text, is_error, _)) = &status_message {
+                                let bg = if *is_error { (0xf7, 0x76, 0x8e) } else { (0xe0, 0xaf, 0x68) };
+                                let text = format!(" {text}");
+                                redraw_status(&mut renderer, &last_frame, |_| StyledStatus::simple(&text, (0x1a, 0x1b, 0x26), bg), prefix_active, selection.as_ref());
+                            }
+                        }
                         Some(ServerMsg::Error { msg }) => error!("Server error: {msg}"),
                         Some(_) => {}
                         None => break, // reader task ended
@@ -852,6 +956,67 @@ impl VtxClient {
                         }
 
                         TermEvent::Key(key_event) => {
+                            // === Command prompt: intercept all keys ===
+                            let mut prompt_action: Option<InputAction> = None;
+                            if let Some(p) = prompt.as_mut() {
+                                let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
+                                let mut close = false;
+                                match key_event.code {
+                                    KeyCode::Esc => close = true,
+                                    KeyCode::Char('c') if ctrl => close = true,
+                                    KeyCode::Backspace if p.text.is_empty() => close = true,
+                                    KeyCode::Backspace => { p.text.pop(); }
+                                    KeyCode::Char('u') if ctrl => p.text.clear(),
+                                    KeyCode::Char('w') if ctrl => {
+                                        let trimmed = p.text.trim_end().len();
+                                        p.text.truncate(trimmed);
+                                        let cut = p.text.rfind(' ').map(|i| i + 1).unwrap_or(0);
+                                        p.text.truncate(cut);
+                                    }
+                                    KeyCode::Up if !prompt_history.is_empty() => {
+                                        let i = p.history_pos.map(|i| i.saturating_sub(1)).unwrap_or(prompt_history.len() - 1);
+                                        p.history_pos = Some(i);
+                                        p.text = prompt_history[i].clone();
+                                    }
+                                    KeyCode::Down => {
+                                        match p.history_pos {
+                                            Some(i) if i + 1 < prompt_history.len() => {
+                                                p.history_pos = Some(i + 1);
+                                                p.text = prompt_history[i + 1].clone();
+                                            }
+                                            _ => {
+                                                p.history_pos = None;
+                                                p.text.clear();
+                                            }
+                                        }
+                                    }
+                                    KeyCode::Enter => {
+                                        let line = p.command_line();
+                                        if p.template.is_none() && !p.text.trim().is_empty()
+                                            && prompt_history.last() != Some(&p.text)
+                                        {
+                                            prompt_history.push(p.text.clone());
+                                        }
+                                        close = true;
+                                        if !line.trim().is_empty() {
+                                            prompt_action = Some(command_action(&line));
+                                        }
+                                    }
+                                    KeyCode::Char(c) if !ctrl && !key_event.modifiers.contains(KeyModifiers::ALT) => p.text.push(c),
+                                    _ => {}
+                                }
+                                if close {
+                                    prompt = None;
+                                    // Ask for a fresh frame to restore the real status bar.
+                                    send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
+                                } else if let Some(p) = &prompt {
+                                    redraw_status(&mut renderer, &last_frame, |s| p.status(s), prefix_active, selection.as_ref());
+                                }
+                                if prompt_action.is_none() {
+                                    continue;
+                                }
+                            }
+
                             // === Search mode: intercept all keys ===
                             if search_mode {
                                 match key_event.code {
@@ -1137,7 +1302,10 @@ impl VtxClient {
                                 send_msg(&mut writer, &ClientMsg::ScrollBack { offset: 0 }).await?;
                             }
 
-                            let action = process_key(key_event, &mut prefix_active, &key_config);
+                            let action = match prompt_action.take() {
+                                Some(a) => a,
+                                None => process_key(key_event, &mut prefix_active, &key_config),
+                            };
                             match action {
                                 InputAction::Send(msg) => {
                                     send_msg(&mut writer, &msg).await?;
@@ -1208,6 +1376,11 @@ impl VtxClient {
                                             selection.as_ref(),
                                         );
                                     }
+                                }
+                                InputAction::Prompt { label, initial, template } => {
+                                    let p = PromptState { label, text: initial, template, history_pos: None };
+                                    redraw_status(&mut renderer, &last_frame, |s| p.status(s), prefix_active, selection.as_ref());
+                                    prompt = Some(p);
                                 }
                                 InputAction::None => {}
                             }
@@ -1311,7 +1484,9 @@ fn action_from_name(name: &str) -> InputAction {
         "close-popup" => InputAction::Send(ClientMsg::ClosePopup),
         "source-config" => InputAction::SourceConfig,
         "settings" => InputAction::OpenSettings,
-        _ => InputAction::None,
+        // Anything else is a command line: `vtx.bind("prefix", "S",
+        // "split-window -h -c '#{pane_current_path}'")`.
+        other => command_action(other),
     }
 }
 
@@ -1503,6 +1678,19 @@ fn handle_prefix_key(key: KeyEvent, cfg: &KeyConfig) -> InputAction {
             InputAction::Send(ClientMsg::FocusDirection { dir: Direction::Right })
         }
         KeyCode::Char(' ') => InputAction::Send(ClientMsg::LayoutCycle),
+        // tmux defaults
+        KeyCode::Char(':') => command_action("command-prompt"),
+        KeyCode::Char('"') => command_action("split-window -v"),
+        KeyCode::Char('%') => command_action("split-window -h"),
+        KeyCode::Char(',') => command_action("command-prompt -p rename-window 'rename-window -- %%'"),
+        KeyCode::Char('$') => command_action("command-prompt -p rename-session 'rename-session -- %%'"),
+        KeyCode::Char('&') => command_action("kill-window"),
+        KeyCode::Char(';') => command_action("select-pane -l"),
+        KeyCode::Char('o') => command_action("select-pane -t :.+"),
+        KeyCode::Char('{') => command_action("swap-pane -U"),
+        KeyCode::Char('}') => command_action("swap-pane -D"),
+        KeyCode::Char('L') => command_action("last-window"),
+        KeyCode::Char(c @ '0'..='9') => command_action(&format!("select-window -t {c}")),
         _ => InputAction::None,
     }
 }

@@ -1,0 +1,919 @@
+//! Executes tmux-style commands (`vtx_core::command`) against server state.
+//!
+//! Every way of issuing a command ends up here: the `prefix + :` prompt and
+//! command key bindings (from an attached client), and `vtx <command>` from a
+//! shell (an unattached client). Where an existing `ClientMsg` handler already
+//! implements the behaviour, the command is translated into that message and
+//! run against a client context pointed at the command's target.
+
+use std::collections::HashMap;
+
+use vtx_core::command::{self, Command};
+use vtx_core::ipc::{ClientMsg, ServerMsg};
+use vtx_core::{PaneId, SessionId};
+use vtx_plugin::hooks::{HookContext, HookEvent};
+
+use super::{ClientState, ServerState, handle_message, process_plugin_actions};
+use crate::pane::Pane;
+use crate::session::{Session, Window};
+
+/// Where a command acts: a pane in a window of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Ctx {
+    pub sid: SessionId,
+    pub win: usize,
+    pub pane: PaneId,
+}
+
+/// Outcome of running a command line.
+#[derive(Default)]
+struct Outcome {
+    output: Vec<String>,
+    /// A message that should replace the generic result (e.g. `Detached`
+    /// when the client's own session was killed).
+    special: Option<ServerMsg>,
+}
+
+/// Run a command line and build the reply for the client that sent it.
+pub(super) fn run(st: &mut ServerState, cs: &mut ClientState, line: &str) -> ServerMsg {
+    let commands = match command::parse(line) {
+        Ok(c) => c,
+        Err(e) => return ServerMsg::CommandResult { output: vec![], error: Some(e) },
+    };
+    let mut out = Outcome::default();
+    let mut error = None;
+    for cmd in commands {
+        let result = execute(st, cs, cmd, &mut out);
+        // Keep last-window / last-pane history current between commands,
+        // so `select-window -t 2 ; last-window` behaves.
+        for s in st.sessions.values_mut() {
+            s.note_focus();
+        }
+        if let Err(e) = result {
+            error = Some(e);
+            break;
+        }
+        if out.special.is_some() {
+            break;
+        }
+    }
+    if error.is_some() {
+        return ServerMsg::CommandResult { output: out.output, error };
+    }
+    // The client's session may have gone away (kill-session, last pane).
+    if let Some(sid) = cs.attached_session
+        && !st.sessions.contains_key(&sid)
+    {
+        cs.attached_session = None;
+        return ServerMsg::Detached;
+    }
+    out.special
+        .unwrap_or(ServerMsg::CommandResult { output: out.output, error: None })
+}
+
+/// The context a command acts on when it doesn't name a target: the attached
+/// client's current pane; for `vtx <cmd>` run from a shell, the pane that
+/// shell lives in; otherwise the newest session.
+pub(super) fn default_ctx(st: &ServerState, cs: &ClientState) -> Result<Ctx, String> {
+    if let Some(sid) = cs.attached_session
+        && let Some(s) = st.sessions.get(&sid)
+    {
+        return Ok(Ctx { sid, win: s.active_window, pane: s.active_window().focused_pane });
+    }
+    if let Some(pid) = cs.peer_pid
+        && let Some(ctx) = pane_containing_process(st, pid)
+    {
+        return Ok(ctx);
+    }
+    let (sid, s) = st
+        .sessions
+        .iter()
+        .max_by_key(|(id, _)| id.0)
+        .ok_or("no sessions")?;
+    Ok(Ctx { sid: *sid, win: s.active_window, pane: s.active_window().focused_pane })
+}
+
+/// Find the pane whose shell is an ancestor of `pid`, by walking the parent
+/// chain in /proc. This is how `vtx split-window` typed in a pane knows which
+/// pane it was typed in, without relying on environment variables.
+fn pane_containing_process(st: &ServerState, pid: u32) -> Option<Ctx> {
+    let mut by_pid: HashMap<u32, Ctx> = HashMap::new();
+    for (sid, s) in &st.sessions {
+        for (wi, w) in s.windows.iter().enumerate() {
+            for (id, p) in &w.panes {
+                if let Some(child) = p.child_pid {
+                    by_pid.insert(child, Ctx { sid: *sid, win: wi, pane: *id });
+                }
+            }
+        }
+    }
+    let mut cur = pid;
+    for _ in 0..64 {
+        if let Some(ctx) = by_pid.get(&cur) {
+            return Some(*ctx);
+        }
+        cur = parent_pid(cur)?;
+        if cur <= 1 {
+            return None;
+        }
+    }
+    None
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the parenthesised command name: state, ppid, ...
+    let after = &stat[stat.rfind(')')? + 1..];
+    after.split_whitespace().nth(1)?.parse().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Target resolution: [session][:window][.pane], %pane-id, $session-id
+// ---------------------------------------------------------------------------
+
+fn find_session(st: &ServerState, name: &str) -> Result<SessionId, String> {
+    if let Some(id) = name.strip_prefix('$').and_then(|n| n.parse().ok()) {
+        let sid = SessionId(id);
+        if st.sessions.contains_key(&sid) {
+            return Ok(sid);
+        }
+    }
+    st.sessions
+        .iter()
+        .find(|(_, s)| s.name == name)
+        .map(|(id, _)| *id)
+        .ok_or_else(|| format!("can't find session: {name}"))
+}
+
+fn find_window(s: &Session, spec: &str, current: usize) -> Result<usize, String> {
+    let n = s.windows.len();
+    let idx = match spec {
+        "" => current,
+        "!" => s.last_window.filter(|w| *w < n).ok_or("no last window")?,
+        "+" => (current + 1) % n,
+        "-" => (current + n - 1) % n,
+        "^" => 0,
+        "$" => n - 1,
+        _ => match spec.parse::<usize>() {
+            Ok(i) => i,
+            Err(_) => s
+                .windows
+                .iter()
+                .position(|w| w.name == spec)
+                .ok_or_else(|| format!("can't find window: {spec}"))?,
+        },
+    };
+    if idx < n { Ok(idx) } else { Err(format!("can't find window: {spec}")) }
+}
+
+fn find_pane(w: &Window, spec: &str, current: PaneId, last: Option<PaneId>) -> Result<PaneId, String> {
+    let ids = w.layout.pane_ids();
+    let pos = ids.iter().position(|p| *p == current).unwrap_or(0);
+    let id = match spec {
+        "" => current,
+        "!" => last.filter(|p| ids.contains(p)).ok_or("no last pane")?,
+        "+" => ids[(pos + 1) % ids.len()],
+        "-" => ids[(pos + ids.len() - 1) % ids.len()],
+        _ => {
+            if let Some(id) = spec.strip_prefix('%').and_then(|n| n.parse().ok()) {
+                PaneId(id)
+            } else {
+                let i: usize = spec.parse().map_err(|_| format!("can't find pane: {spec}"))?;
+                *ids.get(i).ok_or_else(|| format!("can't find pane: {spec}"))?
+            }
+        }
+    };
+    if w.panes.contains_key(&id) { Ok(id) } else { Err(format!("can't find pane: {spec}")) }
+}
+
+/// Resolve a pane target relative to `ctx`.
+fn resolve_pane(st: &ServerState, ctx: Ctx, target: Option<&str>) -> Result<Ctx, String> {
+    let Some(t) = target else { return Ok(ctx) };
+
+    // %N: a pane id, searched in the current session first.
+    if let Some(id) = t.strip_prefix('%').and_then(|n| n.parse::<u32>().ok()) {
+        let id = PaneId(id);
+        let mut order: Vec<SessionId> = vec![ctx.sid];
+        order.extend(st.sessions.keys().filter(|s| **s != ctx.sid));
+        for sid in order {
+            if let Some(s) = st.sessions.get(&sid)
+                && let Some(win) = s.windows.iter().position(|w| w.panes.contains_key(&id))
+            {
+                return Ok(Ctx { sid, win, pane: id });
+            }
+        }
+        return Err(format!("can't find pane: {t}"));
+    }
+
+    let (sess_part, rest) = match t.split_once(':') {
+        Some((s, r)) => (Some(s), Some(r)),
+        None => (None, None),
+    };
+    let (win_part, pane_part) = match rest {
+        Some(r) => match r.split_once('.') {
+            Some((w, p)) => (w, Some(p)),
+            None => (r, None),
+        },
+        // No ':' — "N", "+", "!" etc. name a pane in the current window;
+        // anything else is a session name.
+        None => match t.split_once('.') {
+            Some((w, p)) => (w, Some(p)),
+            None if t.parse::<usize>().is_ok() || ["+", "-", "!"].contains(&t) => ("", Some(t)),
+            None => {
+                let sid = find_session(st, t)?;
+                let s = &st.sessions[&sid];
+                return Ok(Ctx { sid, win: s.active_window, pane: s.active_window().focused_pane });
+            }
+        },
+    };
+
+    let sid = match sess_part {
+        Some("") | None => ctx.sid,
+        Some(name) => find_session(st, name)?,
+    };
+    let s = st.sessions.get(&sid).ok_or("session gone")?;
+    let current_win = if sid == ctx.sid { ctx.win } else { s.active_window };
+    let win = find_window(s, win_part, current_win)?;
+    let w = &s.windows[win];
+    let current_pane = if sid == ctx.sid && win == ctx.win { ctx.pane } else { w.focused_pane };
+    let pane = find_pane(w, pane_part.unwrap_or(""), current_pane, s.last_pane)?;
+    Ok(Ctx { sid, win, pane })
+}
+
+/// Resolve a window target: like a pane target, but a bare number names a
+/// window rather than a pane (`select-window -t 2`).
+fn resolve_window(st: &ServerState, ctx: Ctx, target: Option<&str>) -> Result<Ctx, String> {
+    match target {
+        Some(t) if !t.contains(':') && !t.starts_with('%') && !t.starts_with('$') => {
+            let s = st.sessions.get(&ctx.sid).ok_or("session gone")?;
+            match find_window(s, t, ctx.win) {
+                Ok(win) => Ok(Ctx { sid: ctx.sid, win, pane: s.windows[win].focused_pane }),
+                // Fall back to a session name, as tmux does.
+                Err(e) => match find_session(st, t) {
+                    Ok(sid) => resolve_pane(st, ctx, Some(&format!("{}:", st.sessions[&sid].name))),
+                    Err(_) => Err(e),
+                },
+            }
+        }
+        Some(t) if !t.contains(':') && t.starts_with('$') => resolve_pane(st, ctx, Some(&format!("{t}:"))),
+        _ => resolve_pane(st, ctx, target),
+    }
+}
+
+fn resolve_session(st: &ServerState, ctx: Ctx, target: Option<&str>) -> Result<SessionId, String> {
+    match target {
+        None => Ok(ctx.sid),
+        Some(t) => find_session(st, t.split(':').next().unwrap_or(t)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formats: #{var}, #{?cond,then,else}, #S #W #I #P #T #H #h #D ##
+// ---------------------------------------------------------------------------
+
+fn format_var(st: &ServerState, ctx: Ctx, name: &str) -> Option<String> {
+    let s = st.sessions.get(&ctx.sid)?;
+    let w = s.windows.get(ctx.win)?;
+    let p = w.panes.get(&ctx.pane);
+    let host = || std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string());
+    Some(match name {
+        "session_name" => s.name.clone(),
+        "session_id" => format!("${}", ctx.sid.0),
+        "session_windows" => s.windows.len().to_string(),
+        "window_index" => ctx.win.to_string(),
+        "window_name" => w.name.clone(),
+        "window_panes" => w.layout.pane_ids().len().to_string(),
+        "window_active" => bool_str(ctx.win == s.active_window),
+        "window_zoomed_flag" => bool_str(w.zoomed_pane.is_some()),
+        "pane_id" => format!("%{}", ctx.pane.0),
+        "pane_index" => w.layout.pane_ids().iter().position(|id| *id == ctx.pane)?.to_string(),
+        "pane_active" => bool_str(w.focused_pane == ctx.pane),
+        "pane_width" => p?.parser.grid.cols.to_string(),
+        "pane_height" => p?.parser.grid.rows.to_string(),
+        "pane_title" => p?.parser.grid.title.clone(),
+        "pane_pid" => p?.child_pid?.to_string(),
+        "pane_current_path" => p?.read_cwd()?,
+        "pane_current_command" => p?.current_command()?,
+        "pane_in_mode" | "pane_dead" => bool_str(false),
+        "host" => host()?,
+        "host_short" => host()?.split('.').next()?.to_string(),
+        _ => return None,
+    })
+}
+
+fn bool_str(b: bool) -> String {
+    if b { "1".into() } else { "0".into() }
+}
+
+/// Expand tmux format strings against `ctx`. Unknown variables expand to
+/// nothing, as in tmux.
+pub(super) fn expand(st: &ServerState, ctx: Ctx, fmt: &str) -> String {
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '#' {
+            out.push(c);
+            continue;
+        }
+        let short = |v: &str| format_var(st, ctx, v).unwrap_or_default();
+        match chars.next() {
+            Some('#') => out.push('#'),
+            Some('S') => out.push_str(&short("session_name")),
+            Some('W') => out.push_str(&short("window_name")),
+            Some('I') => out.push_str(&short("window_index")),
+            Some('P') => out.push_str(&short("pane_index")),
+            Some('D') => out.push_str(&short("pane_id")),
+            Some('T') => out.push_str(&short("pane_title")),
+            Some('H') => out.push_str(&short("host")),
+            Some('h') => out.push_str(&short("host_short")),
+            Some('{') => {
+                // Take the body up to the matching '}'.
+                let mut depth = 1;
+                let mut body = String::new();
+                for ch in chars.by_ref() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    body.push(ch);
+                }
+                if let Some(cond) = body.strip_prefix('?') {
+                    let parts = split_top_level(cond);
+                    let truthy = {
+                        let v = format_var(st, ctx, parts.first().map(|s| s.as_str()).unwrap_or(""))
+                            .unwrap_or_default();
+                        !v.is_empty() && v != "0"
+                    };
+                    let branch = if truthy { parts.get(1) } else { parts.get(2) };
+                    out.push_str(&expand(st, ctx, branch.map(|s| s.as_str()).unwrap_or("")));
+                } else {
+                    out.push_str(&format_var(st, ctx, &body).unwrap_or_default());
+                }
+            }
+            Some(other) => {
+                out.push('#');
+                out.push(other);
+            }
+            None => out.push('#'),
+        }
+    }
+    out
+}
+
+/// Split on commas not nested inside `#{...}`.
+fn split_top_level(s: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut depth = 0;
+    for c in s.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        parts.last_mut().unwrap().push(c);
+    }
+    parts
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+/// Run an existing `ClientMsg` handler as if sent by a client attached to
+/// `ctx.sid` with `ctx` focused. With `restore`, the session's previous
+/// active window and focus are put back afterwards (for commands like
+/// `resize-pane -t` that act on a pane without selecting it).
+fn via_msg(st: &mut ServerState, cs: &mut ClientState, ctx: Ctx, restore: bool, msg: ClientMsg) -> Result<Option<ServerMsg>, String> {
+    let saved = {
+        let s = st.sessions.get_mut(&ctx.sid).ok_or("session gone")?;
+        let saved = (s.active_window, s.windows.get(ctx.win).map(|w| w.focused_pane));
+        s.active_window = ctx.win;
+        s.windows[ctx.win].focused_pane = ctx.pane;
+        saved
+    };
+    let (cols, rows) = match cs.attached_session {
+        Some(sid) if sid == ctx.sid => (cs.cols, cs.rows),
+        _ => {
+            let a = st.sessions[&ctx.sid].area;
+            (a.0, a.1 + 1)
+        }
+    };
+    let mut tmp = ClientState { attached_session: Some(ctx.sid), cols, rows, scroll_offset: 0, peer_pid: None };
+    let reply = handle_message(st, &mut tmp, msg);
+
+    if restore
+        && let Some(s) = st.sessions.get_mut(&ctx.sid)
+    {
+        if saved.0 < s.windows.len() {
+            s.active_window = saved.0;
+        }
+        if let (Some(f), Some(w)) = (saved.1, s.windows.get_mut(ctx.win))
+            && w.panes.contains_key(&f)
+        {
+            w.focused_pane = f;
+        }
+    }
+    match reply {
+        ServerMsg::Error { msg } => Err(msg),
+        ServerMsg::Render { .. } | ServerMsg::CommandResult { .. } => Ok(None),
+        other => Ok(Some(other)),
+    }
+}
+
+fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut Outcome) -> Result<(), String> {
+    if cmd.is_client_side() {
+        return Err("this command only works from an attached client (key binding or prompt)".into());
+    }
+    // These don't need a session.
+    match &cmd {
+        Command::ListCommands => {
+            out.output = command::COMMANDS
+                .iter()
+                .map(|(name, aliases, usage)| {
+                    let alias = if aliases.is_empty() { String::new() } else { format!(" ({})", aliases.join(", ")) };
+                    format!("{name}{alias} {usage}").trim_end().to_string()
+                })
+                .collect();
+            return Ok(());
+        }
+        Command::ListSessions => {
+            let mut list: Vec<_> = st.sessions.iter().collect();
+            list.sort_by_key(|(id, _)| id.0);
+            out.output = list
+                .into_iter()
+                .map(|(_, s)| format!("{}: {} windows", s.name, s.windows.len()))
+                .collect();
+            return Ok(());
+        }
+        Command::KillServer => {
+            let reply = handle_message(st, cs, ClientMsg::KillServer);
+            out.special = Some(reply);
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let ctx = default_ctx(st, cs)?;
+    let shell = st.config.default_shell.clone();
+
+    match cmd {
+        Command::SplitWindow { horizontal, detached, cwd, command, target } => {
+            let t = resolve_pane(st, ctx, target.as_deref())?;
+            let cwd = match cwd {
+                Some(c) => Some(expand(st, t, &c)),
+                // Default to the target pane's directory, which is what
+                // nearly everyone configures tmux to do anyway.
+                None => pane(st, t)?.read_cwd(),
+            };
+            let s = st.sessions.get_mut(&t.sid).ok_or("session gone")?;
+            let (pc, pr) = {
+                let g = &s.windows[t.win].panes[&t.pane].parser.grid;
+                (g.cols, g.rows)
+            };
+            let (nc, nr) = if horizontal { (pc / 2, pr) } else { (pc, pr / 2) };
+            let new_id = s.alloc_pane_id();
+            let p = Pane::spawn_with(new_id, nc.max(1), nr.max(1), &shell, cwd.as_deref(), command.as_deref())
+                .map_err(|e| e.to_string())?;
+            let w = &mut s.windows[t.win];
+            w.zoomed_pane = None;
+            w.panes.insert(new_id, p);
+            let dir = if horizontal { vtx_layout::SplitDir::Horizontal } else { vtx_layout::SplitDir::Vertical };
+            w.layout.split(t.pane, new_id, dir);
+            if !detached {
+                w.focused_pane = new_id;
+                s.active_window = t.win;
+            }
+            s.reflow(t.win);
+            hook(st, cs, HookEvent::PaneCreate, t.sid, new_id);
+        }
+        Command::NewWindow { name, detached, cwd, command } => {
+            let cwd = match cwd {
+                Some(c) => Some(expand(st, ctx, &c)),
+                None => pane(st, ctx).ok().and_then(|p| p.read_cwd()),
+            };
+            let s = st.sessions.get_mut(&ctx.sid).ok_or("session gone")?;
+            let (cols, rows) = s.area;
+            let new_id = s.alloc_pane_id();
+            let p = Pane::spawn_with(new_id, cols, rows, &shell, cwd.as_deref(), command.as_deref())
+                .map_err(|e| e.to_string())?;
+            let default_name = command
+                .as_deref()
+                .and_then(|c| c.split_whitespace().next())
+                .unwrap_or(&shell);
+            let name = name.unwrap_or_else(|| basename(default_name));
+            s.windows.push(Window {
+                name,
+                layout: vtx_layout::LayoutNode::single(new_id),
+                panes: HashMap::from([(new_id, p)]),
+                focused_pane: new_id,
+                zoomed_pane: None,
+                popup: None,
+                current_preset: None,
+            });
+            if !detached {
+                s.active_window = s.windows.len() - 1;
+            }
+            hook(st, cs, HookEvent::WindowCreate, ctx.sid, new_id);
+        }
+        Command::KillPane { target } => {
+            let t = resolve_pane(st, ctx, target.as_deref())?;
+            let s = st.sessions.get_mut(&t.sid).ok_or("session gone")?;
+            s.remove_pane(t.win, t.pane);
+            if s.windows.is_empty() {
+                st.sessions.remove(&t.sid);
+            } else {
+                s.reflow_active();
+            }
+            hook(st, cs, HookEvent::PaneClose, t.sid, t.pane);
+        }
+        Command::KillWindow { target } => {
+            let t = resolve_window(st, ctx, target.as_deref())?;
+            let s = st.sessions.get_mut(&t.sid).ok_or("session gone")?;
+            s.remove_window(t.win);
+            if s.windows.is_empty() {
+                st.sessions.remove(&t.sid);
+            } else {
+                s.reflow_active();
+            }
+        }
+        Command::KillSession { target } => {
+            let sid = resolve_session(st, ctx, target.as_deref())?;
+            st.sessions.remove(&sid);
+        }
+        Command::SelectPane { dir, last, target } => {
+            let t = if last {
+                resolve_pane(st, ctx, Some("!"))?
+            } else {
+                resolve_pane(st, ctx, target.as_deref())?
+            };
+            match dir {
+                Some(dir) => {
+                    via_msg(st, cs, t, false, ClientMsg::FocusDirection { dir })?;
+                }
+                None => {
+                    let s = st.sessions.get_mut(&t.sid).ok_or("session gone")?;
+                    s.active_window = t.win;
+                    s.windows[t.win].focused_pane = t.pane;
+                }
+            }
+        }
+        Command::SelectWindow { target, next, previous, last } => {
+            let spec = if next {
+                Some("+".to_string())
+            } else if previous {
+                Some("-".to_string())
+            } else if last {
+                Some("!".to_string())
+            } else {
+                target
+            };
+            let t = resolve_window(st, ctx, spec.as_deref())?;
+            let s = st.sessions.get_mut(&t.sid).ok_or("session gone")?;
+            s.active_window = t.win;
+        }
+        Command::NextWindow => return execute(st, cs, Command::SelectWindow { target: None, next: true, previous: false, last: false }, out),
+        Command::PreviousWindow => return execute(st, cs, Command::SelectWindow { target: None, next: false, previous: true, last: false }, out),
+        Command::LastWindow => return execute(st, cs, Command::SelectWindow { target: None, next: false, previous: false, last: true }, out),
+        Command::RenameWindow { target, name } => {
+            let t = resolve_window(st, ctx, target.as_deref())?;
+            let name = expand(st, t, &name);
+            st.sessions.get_mut(&t.sid).ok_or("session gone")?.windows[t.win].name = name;
+        }
+        Command::RenameSession { target, name } => {
+            let sid = resolve_session(st, ctx, target.as_deref())?;
+            let name = expand(st, ctx, &name);
+            if name.is_empty() || name.contains(':') || name.contains('.') {
+                return Err(format!("bad session name: {name}"));
+            }
+            if st.sessions.iter().any(|(id, s)| *id != sid && s.name == name) {
+                return Err(format!("duplicate session: {name}"));
+            }
+            st.sessions.get_mut(&sid).ok_or("session gone")?.name = name;
+        }
+        Command::ResizePane { target, dir, amount, zoom } => {
+            let t = resolve_pane(st, ctx, target.as_deref())?;
+            if zoom {
+                via_msg(st, cs, t, false, ClientMsg::ZoomPane)?;
+            }
+            if let Some(dir) = dir {
+                via_msg(st, cs, t, true, ClientMsg::ResizePane { dir, amount })?;
+            }
+        }
+        Command::SwapPane { dir } => {
+            via_msg(st, cs, ctx, false, ClientMsg::SwapPane { dir })?;
+        }
+        Command::SelectLayout { preset, next } => {
+            let msg = match preset {
+                Some(preset) => ClientMsg::SelectLayout { preset },
+                None if next => ClientMsg::LayoutCycle,
+                None => return Ok(()),
+            };
+            via_msg(st, cs, ctx, false, msg)?;
+        }
+        Command::SendKeys { target, literal, keys } => {
+            let t = resolve_pane(st, ctx, target.as_deref())?;
+            let p = pane_mut(st, t)?;
+            let app_cursor = p.parser.grid.application_cursor_keys;
+            let mut data = Vec::new();
+            for k in &keys {
+                if literal {
+                    data.extend_from_slice(k.as_bytes());
+                } else {
+                    data.extend(command::key_bytes(k, app_cursor));
+                }
+            }
+            p.write_input(&data).map_err(|e| e.to_string())?;
+        }
+        Command::DisplayMessage { target, print, message } => {
+            let t = resolve_pane(st, ctx, target.as_deref())?;
+            let text = expand(st, t, &message);
+            if print || cs.attached_session.is_none() {
+                out.output.push(text);
+            } else {
+                st.sessions.get_mut(&t.sid).ok_or("session gone")?.show_message(text);
+            }
+        }
+        Command::RunShell { command, background } => {
+            let cmdline = expand(st, ctx, &command);
+            let cwd = pane(st, ctx).ok().and_then(|p| p.read_cwd());
+            let tx = st.shell_results_tx.clone();
+            let sid = ctx.sid;
+            // Never block the event loop (and every other client) on a
+            // user command: run it on its own thread and post the result.
+            std::thread::spawn(move || {
+                let mut c = std::process::Command::new("/bin/sh");
+                c.arg("-c").arg(&cmdline).stdin(std::process::Stdio::null());
+                if let Some(cwd) = cwd {
+                    c.current_dir(cwd);
+                }
+                let msg = match c.output() {
+                    Ok(o) => {
+                        let text = String::from_utf8_lossy(&o.stdout);
+                        let last = text.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string);
+                        match (last, o.status.code()) {
+                            (_, Some(code)) if code != 0 => format!("'{cmdline}' returned {code}"),
+                            (Some(l), _) => l,
+                            (None, _) => String::new(),
+                        }
+                    }
+                    Err(e) => format!("run-shell: {e}"),
+                };
+                if !background && !msg.is_empty() {
+                    let _ = tx.send((sid, msg));
+                }
+            });
+        }
+        Command::SourceFile { path } => {
+            if let Some(reply) = via_msg(st, cs, ctx, false, ClientMsg::SourceConfig { path })? {
+                out.special = Some(reply);
+            }
+        }
+        Command::RespawnPane { target } => {
+            let t = resolve_pane(st, ctx, target.as_deref())?;
+            let (cols, rows, cwd) = {
+                let p = pane(st, t)?;
+                (p.parser.grid.cols, p.parser.grid.rows, p.read_cwd())
+            };
+            // Spawn first so a failure leaves the old pane in place.
+            let fresh = Pane::spawn_with(t.pane, cols, rows, &shell, cwd.as_deref(), None)
+                .map_err(|e| e.to_string())?;
+            let s = st.sessions.get_mut(&t.sid).ok_or("session gone")?;
+            s.windows[t.win].panes.insert(t.pane, fresh);
+        }
+        Command::DisplayPopup { command, close } => {
+            let msg = if close { ClientMsg::ClosePopup } else { ClientMsg::PopupPane { command } };
+            via_msg(st, cs, ctx, false, msg)?;
+        }
+        Command::ListWindows { target } => {
+            let sid = resolve_session(st, ctx, target.as_deref())?;
+            let s = &st.sessions[&sid];
+            out.output = s
+                .windows
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let flag = if i == s.active_window { "*" } else if Some(i) == s.last_window { "-" } else { "" };
+                    format!("{i}: {}{flag} ({} panes)", w.name, w.layout.pane_ids().len())
+                })
+                .collect();
+        }
+        Command::ListPanes { target } => {
+            let t = resolve_window(st, ctx, target.as_deref())?;
+            let w = &st.sessions[&t.sid].windows[t.win];
+            out.output = w
+                .layout
+                .pane_ids()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| {
+                    let p = w.panes.get(id)?;
+                    let active = if *id == w.focused_pane { " (active)" } else { "" };
+                    Some(format!(
+                        "{i}: [{}x{}] %{} {}{active}",
+                        p.parser.grid.cols,
+                        p.parser.grid.rows,
+                        id.0,
+                        p.current_command().unwrap_or_default()
+                    ))
+                })
+                .collect();
+        }
+        Command::Widget { kind } => {
+            via_msg(st, cs, ctx, false, ClientMsg::Widget { kind })?;
+        }
+        Command::SetTheme { name } => {
+            if let Some(reply) = via_msg(st, cs, ctx, false, ClientMsg::SwitchTheme { name })? {
+                out.special = Some(reply);
+            }
+        }
+        Command::ListCommands | Command::ListSessions | Command::KillServer => unreachable!("handled above"),
+        Command::DetachClient
+        | Command::CopyMode
+        | Command::CommandPrompt { .. }
+        | Command::FindPrompt
+        | Command::ShowSettings => unreachable!("client-side"),
+    }
+    Ok(())
+}
+
+fn pane(st: &ServerState, ctx: Ctx) -> Result<&Pane, String> {
+    st.sessions
+        .get(&ctx.sid)
+        .and_then(|s| s.windows.get(ctx.win))
+        .and_then(|w| w.panes.get(&ctx.pane))
+        .ok_or_else(|| "pane gone".to_string())
+}
+
+fn pane_mut(st: &mut ServerState, ctx: Ctx) -> Result<&mut Pane, String> {
+    st.sessions
+        .get_mut(&ctx.sid)
+        .and_then(|s| s.windows.get_mut(ctx.win))
+        .and_then(|w| w.panes.get_mut(&ctx.pane))
+        .ok_or_else(|| "pane gone".to_string())
+}
+
+fn basename(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+fn hook(st: &mut ServerState, cs: &mut ClientState, event: HookEvent, sid: SessionId, pane: PaneId) {
+    let actions = st.plugins.dispatch_hook(event, &HookContext {
+        pane_id: Some(pane.0),
+        session_id: Some(sid.0),
+        ..Default::default()
+    });
+    process_plugin_actions(st, cs, actions);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vtx_core::config::Config;
+
+    /// A server with session "main": window 0 holds panes %1 and %2 (split
+    /// side by side), window 1 holds pane %3. Panes run `cat` so they stay up.
+    fn setup() -> (ServerState, ClientState) {
+        let mut st = ServerState::new(Config::default());
+        st.config.default_shell = "/bin/sh".into();
+        let p1 = Pane::spawn(PaneId(1), 80, 23, "/bin/cat").unwrap();
+        let mut s = Session::new(SessionId(0), "main".into(), p1);
+        s.area = (80, 23);
+        s.split_pane(PaneId(1), vtx_layout::SplitDir::Horizontal, "/bin/cat", 40, 23).unwrap();
+        let p3 = Pane::spawn(PaneId(3), 80, 23, "/bin/cat").unwrap();
+        // split_pane allocated %2; keep the allocator ahead of %3.
+        assert_eq!(s.alloc_pane_id(), PaneId(3));
+        s.windows.push(Window {
+            name: "logs".into(),
+            layout: vtx_layout::LayoutNode::single(PaneId(3)),
+            panes: HashMap::from([(PaneId(3), p3)]),
+            focused_pane: PaneId(3),
+            zoomed_pane: None,
+            popup: None,
+            current_preset: None,
+        });
+        s.windows[0].name = "code".into();
+        s.windows[0].focused_pane = PaneId(1);
+        st.sessions.insert(SessionId(0), s);
+        let cs = ClientState { attached_session: Some(SessionId(0)), cols: 80, rows: 24, scroll_offset: 0, peer_pid: None };
+        (st, cs)
+    }
+
+    fn ok(st: &mut ServerState, cs: &mut ClientState, line: &str) -> Vec<String> {
+        match run(st, cs, line) {
+            ServerMsg::CommandResult { output, error: None } => output,
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+
+    fn err(st: &mut ServerState, cs: &mut ClientState, line: &str) -> String {
+        match run(st, cs, line) {
+            ServerMsg::CommandResult { error: Some(e), .. } => e,
+            other => panic!("{line}: expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn targets_resolve() {
+        let (st, _) = setup();
+        let ctx = Ctx { sid: SessionId(0), win: 0, pane: PaneId(1) };
+        let r = |t: &str| resolve_pane(&st, ctx, Some(t));
+        assert_eq!(r("%3").unwrap(), Ctx { sid: SessionId(0), win: 1, pane: PaneId(3) });
+        assert_eq!(r("1").unwrap().pane, PaneId(2));
+        assert_eq!(r("+").unwrap().pane, PaneId(2));
+        assert_eq!(r("main:1").unwrap().win, 1);
+        assert_eq!(r(":logs").unwrap().pane, PaneId(3));
+        assert_eq!(r("main:0.1").unwrap().pane, PaneId(2));
+        assert_eq!(r("main").unwrap().win, 0);
+        assert!(r("%9").is_err());
+        assert!(r("nope").is_err());
+        assert_eq!(resolve_window(&st, ctx, Some("1")).unwrap().win, 1);
+        assert_eq!(resolve_window(&st, ctx, Some("logs")).unwrap().win, 1);
+    }
+
+    #[test]
+    fn formats_expand() {
+        let (st, _) = setup();
+        let ctx = Ctx { sid: SessionId(0), win: 0, pane: PaneId(2) };
+        assert_eq!(expand(&st, ctx, "#S:#I.#P #{window_name} #{pane_id} ##"), "main:0.1 code %2 #");
+        assert_eq!(expand(&st, ctx, "#{?window_zoomed_flag,Z,-}#{?pane_index,second,first}"), "-second");
+        assert_eq!(expand(&st, ctx, "[#{nope}]"), "[]");
+        assert_eq!(expand(&st, ctx, "#{pane_current_command}"), "cat");
+    }
+
+    #[test]
+    fn window_commands() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "select-window -t 1");
+        assert_eq!(st.sessions[&SessionId(0)].active_window, 1);
+        ok(&mut st, &mut cs, "last-window");
+        assert_eq!(st.sessions[&SessionId(0)].active_window, 0);
+        ok(&mut st, &mut cs, "rename-window -t 1 'build #I'");
+        assert_eq!(st.sessions[&SessionId(0)].windows[1].name, "build 1");
+        assert_eq!(ok(&mut st, &mut cs, "lsw"), vec!["0: code* (2 panes)", "1: build 1- (1 panes)"]);
+        ok(&mut st, &mut cs, "kill-window -t 1");
+        assert_eq!(st.sessions[&SessionId(0)].windows.len(), 1);
+        assert_eq!(err(&mut st, &mut cs, "select-window -t 5"), "can't find window: 5");
+    }
+
+    #[test]
+    fn split_and_kill_panes() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "split-window -v -t %2 ; select-pane -t %1");
+        let w = &st.sessions[&SessionId(0)].windows[0];
+        assert_eq!(w.layout.pane_ids().len(), 3);
+        assert_eq!(w.focused_pane, PaneId(1));
+        // Sizes follow the layout: %2 and the new pane share the right half.
+        assert_eq!(w.panes[&PaneId(2)].parser.grid.rows + w.panes[&PaneId(4)].parser.grid.rows + 1, 23);
+        ok(&mut st, &mut cs, "kill-pane -t %4");
+        assert_eq!(st.sessions[&SessionId(0)].windows[0].layout.pane_ids(), vec![PaneId(1), PaneId(2)]);
+    }
+
+    #[test]
+    fn send_keys_reaches_the_pane() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "send-keys -t %3 'hello vtx' Enter");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            super::super::drain_all_sessions(&mut st);
+            let grid = &st.sessions[&SessionId(0)].windows[1].panes[&PaneId(3)].parser.grid;
+            let text: String = grid.content_cells().iter().flatten().map(|c| c.c).collect();
+            if text.contains("hello vtx") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "keys never echoed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn session_commands_and_errors() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "rename-session work");
+        assert_eq!(ok(&mut st, &mut cs, "ls"), vec!["work: 2 windows"]);
+        assert_eq!(ok(&mut st, &mut cs, "display-message -p '#S/#{window_name}'"), vec!["work/code"]);
+        assert_eq!(err(&mut st, &mut cs, "frobnicate"), "unknown command: frobnicate");
+        assert!(err(&mut st, &mut cs, "detach-client").contains("attached client"));
+        // Killing your own session detaches you.
+        assert!(matches!(run(&mut st, &mut cs, "kill-session"), ServerMsg::Detached));
+        assert!(st.sessions.is_empty());
+    }
+
+    #[test]
+    fn unattached_client_uses_pane_of_calling_process() {
+        let (mut st, _) = setup();
+        // Pretend the CLI was launched from inside %3's process tree.
+        let pid = st.sessions[&SessionId(0)].windows[1].panes[&PaneId(3)].child_pid.unwrap();
+        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: Some(pid) };
+        assert_eq!(ok(&mut st, &mut cli, "display-message '#{pane_id}'"), vec!["%3"]);
+    }
+}

@@ -63,6 +63,11 @@ enum Commands {
         #[command(subcommand)]
         action: ResurrectAction,
     },
+    /// Any tmux-style command, e.g. `vtx split-window -h`,
+    /// `vtx send-keys -t %2 make Enter`, `vtx display -p '#S'`.
+    /// Run `vtx list-commands` to see them all.
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 #[derive(Subcommand)]
@@ -90,7 +95,21 @@ enum ResurrectAction {
 }
 
 #[tokio::main]
-async fn main() -> vtx_core::Result<()> {
+async fn main() {
+    if let Err(e) = run().await {
+        match e {
+            vtx_core::VtxError::Io(ref io)
+                if matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) =>
+            {
+                eprintln!("vtx: no server running");
+            }
+            e => eprintln!("vtx: {e}"),
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> vtx_core::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
@@ -111,6 +130,31 @@ async fn main() -> vtx_core::Result<()> {
                 run_gpu_attach(client, name)?;
             } else {
                 client.run_attach(name).await?;
+            }
+        }
+        Some(Commands::External(argv)) => {
+            use tokio::net::UnixStream;
+            if UnixStream::connect(&config.socket_path).await.is_err() {
+                eprintln!("vtx: no server running");
+                std::process::exit(1);
+            }
+            let line = argv.iter().map(|a| vtx_core::command::quote(a)).collect::<Vec<_>>().join(" ");
+            let client = vtx_client::VtxClient::new(&config);
+            match client.send_command(ClientMsg::Command { line }).await? {
+                ServerMsg::CommandResult { output, error } => {
+                    for l in output {
+                        println!("{l}");
+                    }
+                    if let Some(e) = error {
+                        eprintln!("vtx: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                ServerMsg::Error { msg } => {
+                    eprintln!("vtx: {msg}");
+                    std::process::exit(1);
+                }
+                _ => {}
             }
         }
         Some(Commands::List) => {

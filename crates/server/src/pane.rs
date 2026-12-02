@@ -35,6 +35,25 @@ pub struct Pane {
 
 impl Pane {
     pub fn spawn(id: PaneId, cols: u16, rows: u16, shell: &str) -> Result<Self> {
+        Self::spawn_with(id, cols, rows, shell, None, None)
+    }
+
+    /// Spawn a pane with a specific working directory.
+    pub fn spawn_in_cwd(id: PaneId, cols: u16, rows: u16, shell: &str, cwd: &str) -> Result<Self> {
+        Self::spawn_with(id, cols, rows, shell, Some(cwd), None)
+    }
+
+    /// Spawn `shell` in a new PTY, optionally in `cwd`, and optionally running
+    /// `command` through `shell -c` instead of an interactive shell (like
+    /// tmux's `split-window 'htop'`).
+    pub fn spawn_with(
+        id: PaneId,
+        cols: u16,
+        rows: u16,
+        shell: &str,
+        cwd: Option<&str>,
+        command: Option<&str>,
+    ) -> Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -46,7 +65,15 @@ impl Pane {
             .map_err(|e| VtxError::Pty(e.to_string()))?;
 
         let mut cmd = CommandBuilder::new(shell);
+        if let Some(command) = command {
+            cmd.arg("-c");
+            cmd.arg(command);
+        }
         cmd.env("TERM", "xterm-256color");
+        cmd.env("VTX", "1");
+        if let Some(cwd) = cwd {
+            cmd.cwd(cwd);
+        }
 
         let child = pair.slave
             .spawn_command(cmd)
@@ -100,69 +127,18 @@ impl Pane {
         })
     }
 
-    /// Spawn a pane with a specific working directory.
-    pub fn spawn_in_cwd(id: PaneId, cols: u16, rows: u16, shell: &str, cwd: &str) -> Result<Self> {
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| VtxError::Pty(e.to_string()))?;
-
-        let mut cmd = CommandBuilder::new(shell);
-        cmd.env("TERM", "xterm-256color");
-        cmd.cwd(cwd);
-
-        let child = pair.slave
-            .spawn_command(cmd)
-            .map_err(|e| VtxError::Pty(e.to_string()))?;
-        let child_pid = child.process_id();
-
-        drop(pair.slave);
-
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| VtxError::Pty(e.to_string()))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| VtxError::Pty(e.to_string()))?;
-
-        let (pty_tx, pty_rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name(format!("vtx-pty-{}", id.0))
-            .spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if pty_tx.send(buf[..n].to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
-            .map_err(|e| VtxError::Pty(e.to_string()))?;
-
-        Ok(Pane {
-            id,
-            parser: VtParser::new(cols, rows),
-            backend: PaneBackend::Pty {
-                master: pair.master,
-                writer,
-                pty_rx,
-                child,
-            },
-            dead: false,
-            child_pid,
-        })
+    /// Name of the foreground process in this pane (e.g. `vim`), read from
+    /// the PTY's foreground process group. Widgets report their own name.
+    pub fn current_command(&self) -> Option<String> {
+        match &self.backend {
+            PaneBackend::Pty { master, .. } => {
+                let pid = master.process_group_leader().map(|p| p as u32).or(self.child_pid)?;
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .ok()
+                    .map(|s| s.trim_end().to_string())
+            }
+            PaneBackend::Widget { .. } => Some("widget".into()),
+        }
     }
 
     /// Spawn a new pane running an SSH connection.
@@ -348,6 +324,9 @@ impl Pane {
 
     /// Resize the pane's PTY and grid.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        if self.parser.grid.cols == cols && self.parser.grid.rows == rows {
+            return Ok(());
+        }
         match &mut self.backend {
             PaneBackend::Pty { master, .. } => {
                 master

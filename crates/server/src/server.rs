@@ -17,12 +17,17 @@ use crate::animation::AnimationRegistry;
 use crate::pane::Pane;
 use crate::session::Session;
 
+mod commands;
+
 /// Per-client state tracked by the server.
 struct ClientState {
     attached_session: Option<SessionId>,
     cols: u16,
     rows: u16,
     scroll_offset: i32,
+    /// PID of the connecting process (SO_PEERCRED), used to find the pane a
+    /// `vtx <command>` was typed in.
+    peer_pid: Option<u32>,
 }
 
 /// Shared server state behind a mutex.
@@ -38,6 +43,10 @@ struct ServerState {
     frame_tx: watch::Sender<u64>,
     /// In-flight animations, advanced by the drain tick.
     animations: AnimationRegistry,
+    /// Results of `run-shell` commands, posted from their worker threads and
+    /// shown as status messages by the drain tick.
+    shell_results_tx: std::sync::mpsc::Sender<(SessionId, String)>,
+    shell_results_rx: std::sync::mpsc::Receiver<(SessionId, String)>,
 }
 
 impl ServerState {
@@ -46,6 +55,7 @@ impl ServerState {
         load_plugins_from_dir(&mut plugins);
 
         let (frame_tx, _frame_rx) = watch::channel(0u64);
+        let (shell_results_tx, shell_results_rx) = std::sync::mpsc::channel();
 
         ServerState {
             config,
@@ -55,6 +65,8 @@ impl ServerState {
             active_theme: "Tokyo Night".to_string(),
             frame_tx,
             animations: AnimationRegistry::default(),
+            shell_results_tx,
+            shell_results_rx,
         }
     }
 }
@@ -121,6 +133,7 @@ impl VtxServer {
                 let mut st = drain_state.lock().await;
                 let mut drained = drain_all_sessions(&mut st);
                 drained |= reap_dead_panes(&mut st);
+                drained |= update_status_messages(&mut st);
                 let now = std::time::Instant::now();
                 let done = st.animations.prune(now);
                 for kind in &done {
@@ -162,6 +175,7 @@ async fn handle_client(
     state: Arc<Mutex<ServerState>>,
     stream: UnixStream,
 ) -> vtx_core::Result<()> {
+    let peer_pid = stream.peer_cred().ok().and_then(|c| c.pid()).map(|p| p as u32);
     let (reader, writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let writer = Arc::new(Mutex::new(writer));
@@ -174,6 +188,7 @@ async fn handle_client(
         cols: 80,
         rows: 24,
         scroll_offset: 0,
+        peer_pid,
     };
 
     // Re-render this client whenever any session drains output.
@@ -246,9 +261,25 @@ async fn handle_client(
                     Some(msg) => {
                         let response = {
                             let mut st = state.lock().await;
+                            let is_command = matches!(msg, ClientMsg::Command { .. });
                             let response = handle_message(&mut st, &mut cs, msg);
                             if let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get_mut(&sid)) {
                                 session.area = (cs.cols, cs.rows.saturating_sub(1));
+                                // Size panes of a newly selected window, which
+                                // may have been laid out at an older size.
+                                session.reflow_active();
+                            }
+                            if is_command {
+                                // A command can change any session (from the
+                                // CLI, usually not the sender's), so refresh
+                                // every client.
+                                for session in st.sessions.values_mut() {
+                                    session.reflow_active();
+                                }
+                                st.frame_tx.send_modify(|v| *v = v.wrapping_add(1));
+                            }
+                            for session in st.sessions.values_mut() {
+                                session.note_focus();
                             }
                             response
                         };
@@ -484,6 +515,7 @@ fn handle_message(
             }
             ServerMsg::Error { msg: "Pane not found".into() }
         }
+        ClientMsg::Command { line } => commands::run(st, cs, &line),
         ClientMsg::PaneInput { pane, data } => {
             let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get_mut(&sid)) else {
                 return ServerMsg::Error { msg: "No session attached".into() };
@@ -817,8 +849,8 @@ fn handle_message(
                     let popup_y = (pane_area_rows.saturating_sub(popup_rows)) / 2;
 
                     let new_id = session.alloc_pane_id();
-                    let shell = command.unwrap_or_else(|| st.config.default_shell.clone());
-                    match Pane::spawn(new_id, popup_cols, popup_rows, &shell) {
+                    let shell = st.config.default_shell.clone();
+                    match Pane::spawn_with(new_id, popup_cols, popup_rows, &shell, None, command.as_deref()) {
                         Ok(pane) => {
                             let win = session.active_window_mut();
                             win.panes.insert(new_id, pane);
@@ -1683,6 +1715,12 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
 
 /// Build the styled status bar from the user's StatusBarConfig segments.
 fn build_status_bar(session: &Session, status_cfg: &vtx_core::lua_config::StatusBarConfig, extra: Option<&str>) -> StyledStatus {
+    // A pending message (display-message, run-shell) replaces the bar.
+    if let Some((text, until)) = &session.message
+        && *until > std::time::Instant::now()
+    {
+        return StyledStatus::simple(&format!(" {text}"), (0x1a, 0x1b, 0x26), (0xe0, 0xaf, 0x68));
+    }
     use crate::status;
 
     let win = session.active_window();
@@ -1959,6 +1997,26 @@ fn reap_dead_panes(state: &mut ServerState) -> bool {
         }
     }
     true
+}
+
+/// Post finished `run-shell` results as status messages and clear expired
+/// messages. Returns true if any status bar changed.
+fn update_status_messages(state: &mut ServerState) -> bool {
+    let mut changed = false;
+    while let Ok((sid, text)) = state.shell_results_rx.try_recv() {
+        if let Some(s) = state.sessions.get_mut(&sid) {
+            s.show_message(text);
+            changed = true;
+        }
+    }
+    let now = std::time::Instant::now();
+    for s in state.sessions.values_mut() {
+        if s.message.as_ref().is_some_and(|(_, until)| *until <= now) {
+            s.message = None;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Get a path under `~/.config/vtx/<subdir>`.

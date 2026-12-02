@@ -160,6 +160,52 @@ vtx [OPTIONS] [COMMAND]
 | `vtx resurrect save` | Save current session state to disk |
 | `vtx resurrect restore <name>` | Restore a previously saved session |
 | `vtx resurrect list` | List all saved sessions |
+| `vtx <command> [args]` | Run any [command](#commands), e.g. `vtx split-window -h` |
+
+---
+
+## Commands
+
+vtx speaks tmux's command language. The same commands work from the **prompt** (`prefix + :`), from **key bindings**, and from a **shell** (`vtx <command>`), so tmux muscle memory and scripts carry over. Separate several commands with `;`.
+
+```bash
+vtx split-window -h -c '#{pane_current_path}' htop
+vtx send-keys -t %3 'make test' Enter
+vtx new-window -n logs 'tail -f /var/log/syslog' \; select-window -t 0
+vtx display -p '#S:#I.#P #{pane_current_command}'
+vtx list-commands
+```
+
+When you run `vtx <command>` from inside a pane, vtx works out which pane you typed it in (by walking your shell's process tree), so `vtx split-window` splits *that* pane. From outside vtx, commands act on the newest session.
+
+| Command (alias) | Flags |
+|---|---|
+| `split-window` (`splitw`) | `-h` side by side, `-v` stacked, `-d` don't focus, `-c dir`, `-t pane`, `[command]` |
+| `new-window` (`neww`) | `-n name`, `-d`, `-c dir`, `[command]` |
+| `kill-pane` (`killp`) / `kill-window` (`killw`) / `kill-session` / `kill-server` | `-t target` |
+| `select-pane` (`selectp`) | `-L/-R/-U/-D`, `-l` last pane, `-t pane` |
+| `select-window` (`selectw`) | `-t window`, `-n` / `-p` / `-l` |
+| `next-window` / `previous-window` / `last-window` | |
+| `rename-window` (`renamew`) / `rename-session` (`rename`) | `-t target`, `name` |
+| `resize-pane` (`resizep`) | `-L/-R/-U/-D [amount]`, `-Z` zoom, `-t pane` |
+| `swap-pane` (`swapp`) | `-U/-D/-L/-R` |
+| `select-layout` (`selectl`) / `next-layout` | `even-horizontal`, `even-vertical`, `main-vertical`, `main-horizontal`, `tiled` |
+| `send-keys` (`send`) | `-t pane`, `-l` literal, keys like `Enter`, `C-c`, `M-x`, `Up`, `F5` |
+| `display-message` (`display`) | `-p` print instead of showing in the status bar, `-t pane` |
+| `run-shell` (`run`) | `-b` background; last line of output shows in the status bar |
+| `display-popup` (`popup`) | `[command]`, `-C` close |
+| `respawn-pane` (`respawnp`) | `-t pane` |
+| `list-sessions` (`ls`) / `list-windows` (`lsw`) / `list-panes` (`lsp`) / `list-commands` | |
+| `source-file` (`source`) | `[path]` (Lua config) |
+| `command-prompt` | `-p prompt`, `-I initial`, `[template]` (`%%` is replaced by what you type) |
+| `copy-mode`, `detach-client` (`detach`), `find`, `show-settings` | client-only: bindings and prompt |
+| `widget`, `set-theme` | vtx extras: `widget cpu`, `set-theme Dracula` |
+
+**Targets** (`-t`) use tmux syntax: `%3` (pane id), `2` (window index or, for panes, pane index), `name` (window or session name), `session:window.pane`, and `+` / `-` / `!` for next / previous / last.
+
+**Formats** expand in `display-message`, `-c`, `rename-*` and `run-shell`: `#{session_name}`, `#{window_index}`, `#{window_name}`, `#{pane_id}`, `#{pane_index}`, `#{pane_current_path}`, `#{pane_current_command}`, `#{pane_width}`, `#{pane_height}`, `#{pane_title}`, `#{host}`, conditionals like `#{?window_zoomed_flag,[Z],}`, and the short forms `#S #W #I #P #D #T #H #h ##`.
+
+Panes get `VTX=1` in their environment so shells and scripts can tell they're inside vtx.
 
 ---
 
@@ -171,8 +217,17 @@ The default prefix key is **Ctrl-a** (like GNU screen). Press the prefix, releas
 
 | Key | Action |
 |-----|--------|
+| `:` | Command prompt (Up/Down for history, Ctrl-U clears, Esc cancels) |
 | `"` | Split vertical |
 | `%` | Split horizontal |
+| `,` | Rename window |
+| `$` | Rename session |
+| `&` | Kill window |
+| `0`-`9` | Select window by index |
+| `L` | Last window |
+| `;` | Last pane |
+| `o` | Next pane |
+| `{` / `}` | Swap pane up / down |
 | `\|` | Split horizontal (vim-style default) |
 | `-` | Split vertical (vim-style default) |
 | `x` | Kill pane |
@@ -334,6 +389,14 @@ vtx.bind("prefix", "r", "source-config")
 | `layout-tiled` | Tiled grid layout |
 | `popup` / `close-popup` | Open/close floating popup pane |
 | `source-config` | Reload config from disk |
+
+Any other action string is run as a [command](#commands), so bindings can do anything a command can:
+
+```lua
+vtx.bind("prefix", "S", "split-window -h -c '#{pane_current_path}'")
+vtx.bind("prefix", "g", "new-window -n git lazygit")
+vtx.bind("prefix", "y", "send-keys -t :.+ 'make' Enter")
+```
 
 ### Hot Reload
 

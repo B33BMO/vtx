@@ -30,6 +30,14 @@ pub struct Session {
     /// attached client. Used to reflow when panes change without a client
     /// request in hand (e.g. a shell exiting on its own).
     pub area: (u16, u16),
+    /// Message shown in place of the status bar until the deadline
+    /// (`display-message`, `run-shell` results).
+    pub message: Option<(String, std::time::Instant)>,
+    /// Focus as of the last `note_focus`, and what was focused before it
+    /// (for `last-window` / `select-pane -l`).
+    seen_focus: (usize, PaneId),
+    pub last_window: Option<usize>,
+    pub last_pane: Option<PaneId>,
 }
 
 impl Session {
@@ -61,6 +69,10 @@ impl Session {
             next_pane_id: pane_id.0 + 1,
             created: now,
             area: (80, 23),
+            message: None,
+            seen_focus: (0, pane_id),
+            last_window: None,
+            last_pane: None,
         }
     }
 
@@ -156,14 +168,45 @@ impl Session {
 
     /// Resize every tiled pane of the active window to its layout rect.
     pub fn reflow_active(&mut self) {
+        self.reflow(self.active_window);
+    }
+
+    /// Resize every tiled pane of window `win_idx` to its layout rect.
+    /// Cheap when nothing changed: `Pane::resize` skips same-size resizes.
+    pub fn reflow(&mut self, win_idx: usize) {
         let (cols, rows) = self.area;
-        let rects = self.resolve_layout(cols, rows);
-        let win = self.active_window_mut();
+        let Some(win) = self.windows.get_mut(win_idx) else { return };
+        let area = Rect { x: 0, y: 0, cols, rows };
+        let rects = match win.zoomed_pane {
+            Some(z) => vec![(z, area)],
+            None => win.layout.resolve(area),
+        };
         for (pid, rect) in &rects {
             if let Some(pane) = win.panes.get_mut(pid) {
                 let _ = pane.resize(rect.cols, rect.rows);
             }
         }
+    }
+
+    /// Record the current focus, remembering the previous window/pane when it
+    /// changed. Called after anything that may move focus.
+    pub fn note_focus(&mut self) {
+        let Some(win) = self.windows.get(self.active_window) else { return };
+        let now = (self.active_window, win.focused_pane);
+        if now != self.seen_focus {
+            if now.0 != self.seen_focus.0 {
+                self.last_window = Some(self.seen_focus.0);
+            } else {
+                self.last_pane = Some(self.seen_focus.1);
+            }
+            self.seen_focus = now;
+        }
+    }
+
+    /// Show `text` in place of the status bar for a few seconds.
+    pub fn show_message(&mut self, text: impl Into<String>) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        self.message = Some((text.into(), until));
     }
 
     /// Total number of panes across all windows.
