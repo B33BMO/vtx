@@ -131,10 +131,10 @@ impl Session {
             }
             win.layout.remove(pane);
         }
-        if win.focused_pane == pane || !win.panes.contains_key(&win.focused_pane) {
-            if let Some(first) = win.layout.pane_ids().first() {
-                win.focused_pane = *first;
-            }
+        if (win.focused_pane == pane || !win.panes.contains_key(&win.focused_pane))
+            && let Some(first) = win.layout.pane_ids().first()
+        {
+            win.focused_pane = *first;
         }
         false
     }
