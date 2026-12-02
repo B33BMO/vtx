@@ -26,6 +26,8 @@ enum InputAction {
     Prompt { label: String, initial: String, template: Option<String> },
     /// Open the session/window chooser.
     ChooseTree { windows_expanded: bool },
+    /// Open the paste-buffer picker.
+    ChooseBuffer,
     None,
 }
 
@@ -71,6 +73,7 @@ fn command_action(line: &str) -> InputAction {
             Command::FindPrompt => InputAction::EnterSearchMode,
             Command::ShowSettings => InputAction::OpenSettings,
             Command::ChooseTree { windows_expanded } => InputAction::ChooseTree { windows_expanded },
+            Command::ChooseBuffer => InputAction::ChooseBuffer,
             Command::CommandPrompt { prompt, initial, template } => InputAction::Prompt {
                 label: prompt.map(|p| format!("({p}) ")).unwrap_or_else(|| ":".into()),
                 initial: initial.unwrap_or_default(),
@@ -81,6 +84,32 @@ fn command_action(line: &str) -> InputAction {
         // Server-side commands, and parse errors (the server reports those).
         _ => InputAction::Send(ClientMsg::Command { line: line.to_string() }),
     }
+}
+
+/// Draw the paste-buffer picker over the current frame.
+fn draw_buffer_picker(renderer: &mut TtyRenderer, list: &[vtx_core::ipc::BufferInfo], selected: usize) {
+    let rows: Vec<vtx_renderer_tty::OverlayRow> = list
+        .iter()
+        .enumerate()
+        .map(|(n, b)| {
+            let key = if n < 10 { format!("({n}) ") } else { "    ".into() };
+            vtx_renderer_tty::OverlayRow {
+                text: format!("{key}{}: {} bytes: {}", b.name, b.size, b.preview),
+                dim: false,
+                marked: false,
+            }
+        })
+        .collect();
+    let _ = renderer.render_list_overlay("paste buffers", &rows, selected, "↑↓ move  enter paste  d delete  esc cancel");
+}
+
+/// Put `text` on the system clipboard via OSC 52 (works over SSH, in most
+/// terminals).
+fn copy_to_clipboard(text: &str) {
+    let osc = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
+    let mut out = std::io::stdout();
+    let _ = std::io::Write::write_all(&mut out, osc.as_bytes());
+    let _ = std::io::Write::flush(&mut out);
 }
 
 /// Redraw the last frame with `status` in place of the status bar.
@@ -102,6 +131,8 @@ enum TermEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Resize(u16, u16),
+    /// Text pasted into the outer terminal (bracketed paste).
+    Paste(String),
 }
 
 pub struct VtxClient {
@@ -180,6 +211,10 @@ impl VtxClient {
         // Session/window chooser, and whether one is waiting for its tree.
         let mut chooser: Option<crate::chooser::Chooser> = None;
         let mut chooser_pending: Option<bool> = None;
+        // Paste-buffer picker: buffers and selected row; pending while the
+        // list is being fetched.
+        let mut buffer_picker: Option<(Vec<vtx_core::ipc::BufferInfo>, usize)> = None;
+        let mut buffer_picker_pending = false;
         let mut prompt_history: Vec<String> = Vec::new();
         // Command output or error shown in the status bar until the deadline.
         let mut status_message: Option<(String, bool, std::time::Instant)> = None;
@@ -279,7 +314,8 @@ impl VtxClient {
             tokio::task::spawn_blocking(move || {
                 let _ = crossterm::execute!(
                     std::io::stdout(),
-                    crossterm::event::EnableMouseCapture
+                    crossterm::event::EnableMouseCapture,
+                    crossterm::event::EnableBracketedPaste
                 );
 
                 // `abort()` can't stop a blocking task, and the runtime waits
@@ -301,6 +337,11 @@ impl VtxClient {
                             Ok(Event::Resize(c, r)) => {
                                 let _ = tx.blocking_send(TermEvent::Resize(c, r));
                             }
+                            Ok(Event::Paste(text)) => {
+                                if tx.blocking_send(TermEvent::Paste(text)).is_err() {
+                                    break;
+                                }
+                            }
                             Ok(_) => {}
                             Err(_) => break,
                         }
@@ -309,7 +350,8 @@ impl VtxClient {
 
                 let _ = crossterm::execute!(
                     std::io::stdout(),
-                    crossterm::event::DisableMouseCapture
+                    crossterm::event::DisableMouseCapture,
+                    crossterm::event::DisableBracketedPaste
                 );
             })
         };
@@ -384,6 +426,9 @@ impl VtxClient {
                             if let Some(c) = &chooser {
                                 let _ = renderer.render_list_overlay("sessions", &c.overlay_rows(), c.selected, crate::chooser::FOOTER);
                             }
+                            if let Some((list, sel)) = &buffer_picker {
+                                draw_buffer_picker(&mut renderer, list, *sel);
+                            }
                             // If settings menu is open, redraw it on top of the new frame
                             if settings_menu_open {
                                 let _ = renderer.render_settings_menu(
@@ -450,6 +495,24 @@ impl VtxClient {
                             info!("Config reloaded — prefix: ctrl-{new_prefix}");
                         }
                         Some(ServerMsg::Detached) => break,
+                        Some(ServerMsg::Buffers { list }) => {
+                            if buffer_picker_pending || buffer_picker.is_some() {
+                                buffer_picker_pending = false;
+                                if list.is_empty() {
+                                    if buffer_picker.take().is_some() {
+                                        renderer.invalidate();
+                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
+                                    }
+                                    let until = std::time::Instant::now() + Duration::from_secs(3);
+                                    status_message = Some(("no buffers".into(), false, until));
+                                    redraw_status(&mut renderer, &last_frame, |_| StyledStatus::simple(" no buffers", (0x1a, 0x1b, 0x26), (0xe0, 0xaf, 0x68)), prefix_active, selection.as_ref());
+                                } else {
+                                    let sel = buffer_picker.as_ref().map(|(_, s)| (*s).min(list.len() - 1)).unwrap_or(0);
+                                    draw_buffer_picker(&mut renderer, &list, sel);
+                                    buffer_picker = Some((list, sel));
+                                }
+                            }
+                        }
                         Some(ServerMsg::Tree { sessions, attached, base_index }) => {
                             if let Some(expanded) = chooser_pending.take() {
                                 if let Some(a) = attached {
@@ -673,7 +736,31 @@ impl VtxClient {
                                 _ => {}
                             }
                         }
-                        TermEvent::Mouse(_) if chooser.is_some() => {
+                        TermEvent::Paste(text) => {
+                            if let Some(p) = prompt.as_mut() {
+                                p.text.push_str(&text.replace(['\r', '\n'], " "));
+                                redraw_status(&mut renderer, &last_frame, |s| p.status(s), prefix_active, selection.as_ref());
+                            } else if chooser.is_none() && buffer_picker.is_none() && !search_mode {
+                                if scroll_offset > 0 {
+                                    scroll_offset = 0;
+                                    send_msg(&mut writer, &ClientMsg::ScrollBack { offset: 0 }).await?;
+                                }
+                                // Send it in one write, bracketed if the
+                                // program asked for that (so editors don't
+                                // auto-indent a pasted block).
+                                let bracketed = last_frame.as_ref().and_then(|(panes, focused, ..)| {
+                                    panes.iter().find(|p| p.id == *focused).map(|p| p.modes.bracketed_paste)
+                                }).unwrap_or(false);
+                                let body = text.replace("\r\n", "\r").replace('\n', "\r");
+                                let data = if bracketed {
+                                    format!("\x1b[200~{body}\x1b[201~").into_bytes()
+                                } else {
+                                    body.into_bytes()
+                                };
+                                send_msg(&mut writer, &ClientMsg::Input { data }).await?;
+                            }
+                        }
+                        TermEvent::Mouse(_) if chooser.is_some() || buffer_picker.is_some() => {
                             // The chooser is keyboard-driven; swallow the mouse.
                         }
                         TermEvent::Mouse(_) if settings_menu_open => {
@@ -937,11 +1024,10 @@ impl VtxClient {
                                                     // Copy selected text to clipboard via OSC 52
                                                     let text = renderer.extract_selection_text(sel);
                                                     if !text.is_empty() {
-                                                        let b64 = base64_encode(text.as_bytes());
-                                                        let osc = format!("\x1b]52;c;{b64}\x07");
-                                                        let mut out = std::io::stdout();
-                                                        let _ = std::io::Write::write_all(&mut out, osc.as_bytes());
-                                                        let _ = std::io::Write::flush(&mut out);
+                                                        copy_to_clipboard(&text);
+                                                        // Also keep it in a paste buffer (prefix ] pastes it).
+                                                        let line = format!("set-buffer -- {}", vtx_core::command::quote(&text));
+                                                        send_msg(&mut writer, &ClientMsg::Command { line }).await?;
                                                     }
                                                 }
                                             }
@@ -980,6 +1066,46 @@ impl VtxClient {
                         }
 
                         TermEvent::Key(key_event) => {
+                            // === Buffer picker: intercept all keys ===
+                            if let Some((list, sel)) = buffer_picker.as_mut() {
+                                let mut send: Option<ClientMsg> = None;
+                                let mut close = false;
+                                match key_event.code {
+                                    KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                                    KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(list.len() - 1),
+                                    KeyCode::Enter => {
+                                        let line = format!("paste-buffer -p -b {}", vtx_core::command::quote(&list[*sel].name));
+                                        send = Some(ClientMsg::Command { line });
+                                        close = true;
+                                    }
+                                    KeyCode::Char(d @ '0'..='9') if (d as usize - '0' as usize) < list.len() => {
+                                        let name = &list[d as usize - '0' as usize].name;
+                                        let line = format!("paste-buffer -p -b {}", vtx_core::command::quote(name));
+                                        send = Some(ClientMsg::Command { line });
+                                        close = true;
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('x') | KeyCode::Delete => {
+                                        let line = format!("delete-buffer -b {}", vtx_core::command::quote(&list[*sel].name));
+                                        send_msg(&mut writer, &ClientMsg::Command { line }).await?;
+                                        send = Some(ClientMsg::GetBuffers);
+                                    }
+                                    KeyCode::Esc | KeyCode::Char('q') => close = true,
+                                    KeyCode::Char('c') if key_event.modifiers.contains(KeyModifiers::CONTROL) => close = true,
+                                    _ => {}
+                                }
+                                if let Some(msg) = send {
+                                    send_msg(&mut writer, &msg).await?;
+                                }
+                                if close {
+                                    buffer_picker = None;
+                                    renderer.invalidate();
+                                    send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
+                                } else if let Some((list, sel)) = &buffer_picker {
+                                    draw_buffer_picker(&mut renderer, list, *sel);
+                                }
+                                continue;
+                            }
+
                             // === Chooser: intercept all keys ===
                             if let Some(c) = chooser.as_mut() {
                                 let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
@@ -1282,11 +1408,10 @@ impl VtxClient {
                                             };
                                             let text = renderer.extract_selection_text(&yank_sel);
                                             if !text.is_empty() {
-                                                let b64 = base64_encode(text.as_bytes());
-                                                let osc = format!("\x1b]52;c;{b64}\x07");
-                                                let mut out = std::io::stdout();
-                                                let _ = std::io::Write::write_all(&mut out, osc.as_bytes());
-                                                let _ = std::io::Write::flush(&mut out);
+                                                copy_to_clipboard(&text);
+                                                // Also keep it in a paste buffer (prefix ] pastes it).
+                                                let line = format!("set-buffer -- {}", vtx_core::command::quote(&text));
+                                                send_msg(&mut writer, &ClientMsg::Command { line }).await?;
                                             }
                                         }
                                         // Exit copy mode
@@ -1308,11 +1433,10 @@ impl VtxClient {
                                             };
                                             let text = renderer.extract_selection_text(&yank_sel);
                                             if !text.is_empty() {
-                                                let b64 = base64_encode(text.as_bytes());
-                                                let osc = format!("\x1b]52;c;{b64}\x07");
-                                                let mut out = std::io::stdout();
-                                                let _ = std::io::Write::write_all(&mut out, osc.as_bytes());
-                                                let _ = std::io::Write::flush(&mut out);
+                                                copy_to_clipboard(&text);
+                                                // Also keep it in a paste buffer (prefix ] pastes it).
+                                                let line = format!("set-buffer -- {}", vtx_core::command::quote(&text));
+                                                send_msg(&mut writer, &ClientMsg::Command { line }).await?;
                                             }
                                         }
                                         copy_mode = false;
@@ -1458,6 +1582,10 @@ impl VtxClient {
                                             selection.as_ref(),
                                         );
                                     }
+                                }
+                                InputAction::ChooseBuffer => {
+                                    buffer_picker_pending = true;
+                                    send_msg(&mut writer, &ClientMsg::GetBuffers).await?;
                                 }
                                 InputAction::ChooseTree { windows_expanded } => {
                                     chooser_pending = Some(windows_expanded);
@@ -1828,6 +1956,9 @@ fn handle_prefix_key(key: KeyEvent, cfg: &KeyConfig) -> InputAction {
         KeyCode::Char('s') => command_action("choose-tree -s"),
         KeyCode::Char('w') => command_action("choose-tree -w"),
         KeyCode::Char('!') => command_action("break-pane"),
+        KeyCode::Char(']') => command_action("paste-buffer -p"),
+        KeyCode::Char('=') => command_action("choose-buffer"),
+        KeyCode::Char('#') => command_action("list-buffers"),
         KeyCode::Char(c) if c == cfg.prefix_key && key.modifiers.contains(KeyModifiers::CONTROL) => {
             // Double-tap prefix sends the literal key
             let byte = (c as u8).to_ascii_lowercase() - b'a' + 1;

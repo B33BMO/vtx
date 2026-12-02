@@ -463,6 +463,52 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             out.special = Some(reply);
             return Ok(());
         }
+        Command::SetBuffer { name, append, rename, data } => {
+            match (data, rename) {
+                (Some(d), _) => {
+                    st.buffers.set(name.as_deref(), d, *append);
+                }
+                (None, Some(to)) => st.buffers.rename(name.as_deref(), to)?,
+                (None, None) => return Err("set-buffer: no data given".into()),
+            }
+            return Ok(());
+        }
+        Command::ListBuffers => {
+            out.output = st
+                .buffers
+                .iter()
+                .map(|b| format!("{}: {} bytes: \"{}\"", b.name, b.data.len(), crate::buffers::preview(&b.data, 50)))
+                .collect();
+            return Ok(());
+        }
+        Command::ShowBuffer { name } => {
+            let b = st.buffers.get(name.as_deref()).ok_or("no buffer")?;
+            out.output = b.data.lines().map(str::to_string).collect();
+            return Ok(());
+        }
+        Command::DeleteBuffer { name } => {
+            st.buffers.delete(name.as_deref()).ok_or("no buffer")?;
+            return Ok(());
+        }
+        Command::SaveBuffer { name, append, path } => {
+            let b = st.buffers.get(name.as_deref()).ok_or("no buffer")?;
+            let path = expand_home(path);
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(*append)
+                .truncate(!*append)
+                .open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            std::io::Write::write_all(&mut f, b.data.as_bytes()).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        Command::LoadBuffer { name, path } => {
+            let path = expand_home(path);
+            let data = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            st.buffers.set(name.as_deref(), &data, false);
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -647,6 +693,28 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             let key = st.config.prefix.replace("ctrl-", "C-");
             let data = command::key_bytes(&key, false);
             pane_mut(st, t)?.write_input(&data).map_err(|e| e.to_string())?;
+        }
+        Command::PasteBuffer { name, target, delete, bracketed, raw } => {
+            let t = resolve_pane(st, ctx, target.as_deref())?;
+            let text = st.buffers.get(name.as_deref()).ok_or("no buffer")?.data.clone();
+            // Like tmux: newlines become carriage returns (what Enter
+            // sends) unless -r, and -p brackets the paste when the program
+            // asked for bracketed paste.
+            let text = if raw { text } else { text.replace("\r\n", "\r").replace('\n', "\r") };
+            let p = pane_mut(st, t)?;
+            let mut data = Vec::with_capacity(text.len() + 12);
+            let bracket = bracketed && p.parser.grid.bracketed_paste;
+            if bracket {
+                data.extend_from_slice(b"\x1b[200~");
+            }
+            data.extend_from_slice(text.as_bytes());
+            if bracket {
+                data.extend_from_slice(b"\x1b[201~");
+            }
+            p.write_input(&data).map_err(|e| e.to_string())?;
+            if delete {
+                st.buffers.delete(name.as_deref());
+            }
         }
         Command::DisplayMessage { target, print, message } => {
             let t = resolve_pane(st, ctx, target.as_deref())?;
@@ -919,11 +987,20 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 out.special = Some(reply);
             }
         }
-        Command::ListCommands | Command::ListSessions | Command::KillServer => unreachable!("handled above"),
+        Command::ListCommands
+        | Command::ListSessions
+        | Command::KillServer
+        | Command::SetBuffer { .. }
+        | Command::ListBuffers
+        | Command::ShowBuffer { .. }
+        | Command::DeleteBuffer { .. }
+        | Command::SaveBuffer { .. }
+        | Command::LoadBuffer { .. } => unreachable!("handled above"),
         Command::DetachClient
         | Command::CopyMode
         | Command::CommandPrompt { .. }
         | Command::ChooseTree { .. }
+        | Command::ChooseBuffer
         | Command::FindPrompt
         | Command::ShowSettings => unreachable!("client-side"),
     }
@@ -973,6 +1050,13 @@ fn pane_mut(st: &mut ServerState, ctx: Ctx) -> Result<&mut Pane, String> {
         .and_then(|s| s.windows.get_mut(ctx.win))
         .and_then(|w| w.panes.get_mut(&ctx.pane))
         .ok_or_else(|| "pane gone".to_string())
+}
+
+fn expand_home(path: &str) -> std::path::PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
+        None => std::path::PathBuf::from(path),
+    }
 }
 
 fn basename(path: &str) -> String {
@@ -1122,6 +1206,37 @@ mod tests {
         // Killing your own session detaches you.
         assert!(matches!(run(&mut st, &mut cs, "kill-session"), ServerMsg::Detached));
         assert!(st.sessions.is_empty());
+    }
+
+    #[test]
+    fn paste_buffers() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "set-buffer 'first' ; set-buffer -b named 'line1\nline2' ; set-buffer 'second'");
+        assert_eq!(ok(&mut st, &mut cs, "lsb"), vec![
+            "buffer1: 6 bytes: \"second\"",
+            "named: 11 bytes: \"line1⏎line2\"",
+            "buffer0: 5 bytes: \"first\"",
+        ]);
+        assert_eq!(ok(&mut st, &mut cs, "show-buffer -b named"), vec!["line1", "line2"]);
+        // Paste into %3 (cat echoes it back); newlines become CR.
+        ok(&mut st, &mut cs, "paste-buffer -b named -t %3 -d");
+        assert_eq!(err(&mut st, &mut cs, "show-buffer -b named"), "no buffer");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            super::super::drain_all_sessions(&mut st);
+            let grid = &st.sessions[&SessionId(0)].windows[1].panes[&PaneId(3)].parser.grid;
+            let text: String = grid.content_cells().iter().flatten().map(|c| c.c).collect();
+            if text.contains("line1") && text.contains("line2") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "paste never echoed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // save/load round trip.
+        let path = std::env::temp_dir().join(format!("vtx-buf-{}", std::process::id()));
+        ok(&mut st, &mut cs, &format!("save-buffer {} ; delete-buffer ; load-buffer -b back {}", path.display(), path.display()));
+        assert_eq!(ok(&mut st, &mut cs, "show-buffer -b back"), vec!["second"]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

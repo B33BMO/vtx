@@ -222,6 +222,13 @@ pub enum Command {
     ListWindows { target: Option<String> },
     ListPanes { target: Option<String> },
     ListCommands,
+    SetBuffer { name: Option<String>, append: bool, rename: Option<String>, data: Option<String> },
+    PasteBuffer { name: Option<String>, target: Option<String>, delete: bool, bracketed: bool, raw: bool },
+    ListBuffers,
+    ShowBuffer { name: Option<String> },
+    DeleteBuffer { name: Option<String> },
+    SaveBuffer { name: Option<String>, append: bool, path: String },
+    LoadBuffer { name: Option<String>, path: String },
     BreakPane { detached: bool, name: Option<String>, source: Option<String> },
     JoinPane { horizontal: bool, detached: bool, source: Option<String>, target: Option<String> },
     MoveWindow { source: Option<String>, target: Option<String> },
@@ -238,6 +245,8 @@ pub enum Command {
     /// Interactive session/window tree. `windows_expanded` (`-w`) starts with
     /// every session's windows shown; `-s` starts collapsed.
     ChooseTree { windows_expanded: bool },
+    /// Interactive paste-buffer picker.
+    ChooseBuffer,
     FindPrompt,
     ShowSettings,
 }
@@ -252,6 +261,7 @@ impl Command {
                 | Command::CopyMode
                 | Command::CommandPrompt { .. }
                 | Command::ChooseTree { .. }
+                | Command::ChooseBuffer
                 | Command::FindPrompt
                 | Command::ShowSettings
         )
@@ -262,9 +272,11 @@ impl Command {
 /// error messages.
 pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("break-pane", &["breakp"], "[-d] [-n window-name] [-s src-pane]"),
+    ("choose-buffer", &[], ""),
     ("choose-tree", &[], "[-s|-w]"),
     ("command-prompt", &[], "[-p prompt] [-I initial] [template]"),
     ("copy-mode", &[], ""),
+    ("delete-buffer", &["deleteb"], "[-b buffer-name]"),
     ("detach-client", &["detach"], ""),
     ("display-message", &["display"], "[-p] [-t target-pane] message"),
     ("display-popup", &["popup"], "[-C] [command]"),
@@ -275,7 +287,9 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("kill-session", &[], "[-t target-session]"),
     ("kill-window", &["killw"], "[-t target-window]"),
     ("last-window", &["last"], ""),
+    ("list-buffers", &["lsb"], ""),
     ("list-commands", &["lscm"], ""),
+    ("load-buffer", &["loadb"], "[-b buffer-name] path"),
     ("list-panes", &["lsp"], "[-t target-window]"),
     ("list-sessions", &["ls"], ""),
     ("list-windows", &["lsw"], "[-t target-session]"),
@@ -284,18 +298,22 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("new-window", &["neww"], "[-d] [-n name] [-c dir] [command]"),
     ("next-layout", &["nextl"], ""),
     ("next-window", &["next"], ""),
+    ("paste-buffer", &["pasteb"], "[-dpr] [-b buffer-name] [-t target-pane]"),
     ("previous-window", &["prev"], ""),
     ("rename-session", &["rename"], "[-t target-session] name"),
     ("rename-window", &["renamew"], "[-t target-window] name"),
     ("resize-pane", &["resizep"], "[-LRUDZ] [-t target-pane] [amount]"),
     ("respawn-pane", &["respawnp"], "[-t target-pane]"),
     ("run-shell", &["run"], "[-b] command"),
+    ("save-buffer", &["saveb"], "[-a] [-b buffer-name] path"),
     ("select-layout", &["selectl"], "[-n] [layout-name]"),
     ("select-pane", &["selectp"], "[-LRUDl] [-t target-pane]"),
     ("select-window", &["selectw"], "[-lnp] [-t target-window]"),
     ("send-keys", &["send"], "[-l] [-t target-pane] key ..."),
     ("send-prefix", &[], "[-t target-pane]"),
+    ("set-buffer", &["setb"], "[-a] [-b buffer-name] [-n new-name] data"),
     ("set-theme", &[], "name"),
+    ("show-buffer", &["showb"], "[-b buffer-name]"),
     ("show-settings", &[], ""),
     ("source-file", &["source"], "[path]"),
     ("split-window", &["splitw"], "[-dhv] [-c dir] [-t target-pane] [command]"),
@@ -414,6 +432,29 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
         "list-windows" => Command::ListWindows { target: p("a", "tF")?.value('t') },
         "list-panes" => Command::ListPanes { target: p("as", "tF")?.value('t') },
         "list-commands" => Command::ListCommands,
+        "set-buffer" => {
+            let a = p("aw", "bnt")?;
+            Command::SetBuffer { name: a.value('b'), append: a.has('a'), rename: a.value('n'), data: a.positional.first().cloned() }
+        }
+        "paste-buffer" => {
+            let a = p("dpr", "bst")?;
+            Command::PasteBuffer { name: a.value('b'), target: a.value('t'), delete: a.has('d'), bracketed: a.has('p'), raw: a.has('r') }
+        }
+        "list-buffers" => Command::ListBuffers,
+        "show-buffer" => Command::ShowBuffer { name: p("", "b")?.value('b') },
+        "delete-buffer" => Command::DeleteBuffer { name: p("", "b")?.value('b') },
+        "save-buffer" => {
+            let a = p("a", "b")?;
+            Command::SaveBuffer { name: a.value('b'), append: a.has('a'), path: need(&a, "path")? }
+        }
+        "load-buffer" => {
+            let a = p("w", "bt")?;
+            Command::LoadBuffer { name: a.value('b'), path: need(&a, "path")? }
+        }
+        "choose-buffer" => {
+            p("NrZ", "fFKO")?;
+            Command::ChooseBuffer
+        }
         "break-pane" => {
             let a = p("dP", "nstF")?;
             Command::BreakPane { detached: a.has('d'), name: a.value('n'), source: a.value('s') }
@@ -622,7 +663,7 @@ mod tests {
     fn every_listed_command_parses() {
         for (name, _, _) in COMMANDS {
             let line = match *name {
-                "rename-window" | "rename-session" | "run-shell" | "widget" | "set-theme" | "swap-pane" => continue,
+                "rename-window" | "rename-session" | "run-shell" | "widget" | "set-theme" | "swap-pane" | "save-buffer" | "load-buffer" => continue,
                 n => n.to_string(),
             };
             parse(&line).unwrap_or_else(|e| panic!("{name}: {e}"));

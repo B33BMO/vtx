@@ -127,6 +127,8 @@ pub enum ClientMsg {
     Command { line: String },
     /// Ask for the session/window tree (for the chooser).
     GetTree,
+    /// Ask for the paste buffers (for the buffer chooser).
+    GetBuffers,
 }
 
 /// Preset layout arrangements that can be cycled through.
@@ -187,6 +189,8 @@ pub enum ServerMsg {
     /// Result of a `Command`: output lines (`list-windows`,
     /// `display-message -p`) and/or an error.
     CommandResult { output: Vec<String>, error: Option<String> },
+    /// Paste buffers, newest first.
+    Buffers { list: Vec<BufferInfo> },
     /// Every session and its windows, sorted by session id.
     Tree {
         sessions: Vec<TreeSession>,
@@ -195,6 +199,14 @@ pub enum ServerMsg {
         #[serde(default)]
         base_index: usize,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BufferInfo {
+    pub name: String,
+    pub size: usize,
+    /// First line or so, with control characters made visible.
+    pub preview: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

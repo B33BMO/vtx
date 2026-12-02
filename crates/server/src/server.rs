@@ -49,6 +49,8 @@ struct ServerState {
     /// shown as status messages by the drain tick.
     shell_results_tx: std::sync::mpsc::Sender<(SessionId, String)>,
     shell_results_rx: std::sync::mpsc::Receiver<(SessionId, String)>,
+    /// Paste buffers shared by all sessions, as in tmux.
+    buffers: crate::buffers::PasteBuffers,
 }
 
 impl ServerState {
@@ -69,6 +71,7 @@ impl ServerState {
             animations: AnimationRegistry::default(),
             shell_results_tx,
             shell_results_rx,
+            buffers: Default::default(),
         }
     }
 }
@@ -531,6 +534,17 @@ fn handle_message(
             ServerMsg::Error { msg: "Pane not found".into() }
         }
         ClientMsg::Command { line } => commands::run(st, cs, &line),
+        ClientMsg::GetBuffers => ServerMsg::Buffers {
+            list: st
+                .buffers
+                .iter()
+                .map(|b| vtx_core::ipc::BufferInfo {
+                    name: b.name.clone(),
+                    size: b.data.len(),
+                    preview: crate::buffers::preview(&b.data, 200),
+                })
+                .collect(),
+        },
         ClientMsg::GetTree => {
             let mut sessions: Vec<&Session> = st.sessions.values().collect();
             sessions.sort_by_key(|s| s.id.0);

@@ -204,11 +204,18 @@ When you run `vtx <command>` from inside a pane, vtx works out which pane you ty
 | `list-sessions` (`ls`) / `list-windows` (`lsw`) / `list-panes` (`lsp`) / `list-commands` | |
 | `source-file` (`source`) | `[path]` (Lua config) |
 | `command-prompt` | `-p prompt`, `-I initial`, `[template]` (`%%` is replaced by what you type) |
+| `set-buffer` (`setb`) | `-b name`, `-a` append, `-n new-name`, `data` |
+| `paste-buffer` (`pasteb`) | `-b name`, `-t pane`, `-d` delete after, `-p` bracketed, `-r` keep LF |
+| `list-buffers` (`lsb`) / `show-buffer` (`showb`) / `delete-buffer` (`deleteb`) | `-b name` |
+| `save-buffer` (`saveb`) / `load-buffer` (`loadb`) | `-b name`, `path` (`-a` appends on save) |
 | `choose-tree` | `-s` sessions, `-w` windows |
+| `choose-buffer` | pick a buffer: `enter` pastes, `d` deletes |
 | `copy-mode`, `detach-client` (`detach`), `find`, `show-settings` | client-only: bindings and prompt |
 | `widget`, `set-theme` | vtx extras: `widget cpu`, `set-theme Dracula` |
 
 **The chooser** (`prefix s` / `prefix w`, or `choose-tree`) lists every session and window over the current screen. As you move through it, vtx switches to the highlighted window for real, so the screen behind the list *is* the preview, at full size and live. `Enter` keeps it, and `Esc` puts every session back exactly as it was. Keys: `j/k` or arrows to move, `h/l` to fold/unfold, `0`-`9` to jump straight to a row, `x` to kill the selected window or session.
+
+**Paste buffers** work like tmux's: everything you copy (copy-mode yank, mouse selection) goes on a stack of buffers shared by all sessions, as well as to your system clipboard. `prefix ]` pastes the newest, and `prefix =` picks one. Pasting sends newlines as Enter, and wraps the text in bracketed-paste markers when the program asked for them. Pasting from your own terminal (Ctrl-Shift-V, Cmd-V) is bracketed the same way, so editors don't auto-indent a pasted block.
 
 **Targets** (`-t`) use tmux syntax: `%3` (pane id), `2` (window index or, for panes, pane index), `name` (window or session name), `session:window.pane`, and `+` / `-` / `!` for next / previous / last.
 
@@ -243,6 +250,9 @@ The default prefix key is **Ctrl-a** (like GNU screen). Press the prefix, releas
 | `o` | Next pane |
 | `{` / `}` | Swap pane up / down |
 | `S` | Settings (theme picker) |
+| `]` | Paste the newest buffer |
+| `=` | Choose a buffer to paste |
+| `#` | List buffers |
 | `\|` | Split horizontal (vim-style default) |
 | `-` | Split vertical (vim-style default) |
 | `x` | Kill pane |

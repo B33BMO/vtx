@@ -1,4 +1,5 @@
 mod animation;
+mod buffers;
 pub mod pane;
 pub mod session;
 pub mod server;
