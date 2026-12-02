@@ -408,7 +408,7 @@ fn via_msg(st: &mut ServerState, cs: &mut ClientState, ctx: Ctx, restore: bool, 
             (a.0, a.1 + 1)
         }
     };
-    let mut tmp = ClientState { attached_session: Some(ctx.sid), cols, rows, scroll_offset: 0, peer_pid: None };
+    let mut tmp = ClientState { attached_session: Some(ctx.sid), cols, rows, scroll_offset: 0, peer_pid: None, last_session: None };
     let reply = handle_message(st, &mut tmp, msg);
 
     if restore
@@ -734,6 +734,169 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 })
                 .collect();
         }
+        Command::BreakPane { detached, name, source } => {
+            let src = resolve_pane(st, ctx, source.as_deref())?;
+            let s = st.sessions.get_mut(&src.sid).ok_or("session gone")?;
+            if s.windows[src.win].layout.pane_ids().len() < 2 {
+                return Err("can't break with only one pane".into());
+            }
+            let (pane, _) = s.take_pane(src.win, src.pane).ok_or("pane gone")?;
+            let name = name.unwrap_or_else(|| pane.current_command().unwrap_or_else(|| basename(&shell)));
+            let id = pane.id;
+            s.windows.push(Window {
+                name,
+                layout: vtx_layout::LayoutNode::single(id),
+                panes: HashMap::from([(id, pane)]),
+                focused_pane: id,
+                zoomed_pane: None,
+                popup: None,
+                current_preset: None,
+            });
+            let new_win = s.windows.len() - 1;
+            if !detached {
+                s.active_window = new_win;
+            }
+            s.reflow(src.win);
+            s.reflow(new_win);
+        }
+        Command::JoinPane { horizontal, detached, source, target } => {
+            if source.is_none() && target.is_none() {
+                return Err("join-pane: give a source (-s) or target (-t)".into());
+            }
+            let src = resolve_pane(st, ctx, source.as_deref())?;
+            let mut dst = resolve_pane(st, ctx, target.as_deref())?;
+            if src == dst {
+                return Err("source and target panes must be different".into());
+            }
+            let s = st.sessions.get_mut(&src.sid).ok_or("session gone")?;
+            let (mut pane, window_removed) = s.take_pane(src.win, src.pane).ok_or("pane gone")?;
+            if window_removed && src.sid == dst.sid && src.win < dst.win {
+                dst.win -= 1;
+            }
+            if s.windows.is_empty() {
+                st.sessions.remove(&src.sid);
+            } else if !window_removed {
+                s.reflow(src.win);
+            }
+            let d = st.sessions.get_mut(&dst.sid).ok_or("target session gone")?;
+            if src.sid != dst.sid {
+                pane = d.adopt_pane(pane);
+            }
+            let id = pane.id;
+            let w = d.windows.get_mut(dst.win).ok_or("target window gone")?;
+            w.zoomed_pane = None;
+            w.panes.insert(id, pane);
+            let dir = if horizontal { vtx_layout::SplitDir::Horizontal } else { vtx_layout::SplitDir::Vertical };
+            w.layout.split(dst.pane, id, dir);
+            if !detached {
+                w.focused_pane = id;
+                d.active_window = dst.win;
+            }
+            d.reflow(dst.win);
+        }
+        Command::MoveWindow { source, target } => {
+            let src = resolve_window(st, ctx, source.as_deref())?;
+            // Destination: "session:index", "session:", "index", or "session".
+            let (dst_sid, dst_idx) = match target.as_deref() {
+                None => return Err("move-window: give a target (-t)".into()),
+                Some(t) => match t.split_once(':') {
+                    Some((sess, idx)) => {
+                        let sid = if sess.is_empty() { src.sid } else { find_session(st, sess)? };
+                        (sid, idx.parse::<usize>().ok())
+                    }
+                    None => match t.parse::<usize>() {
+                        Ok(i) => (src.sid, Some(i)),
+                        Err(_) => (find_session(st, t)?, None),
+                    },
+                },
+            };
+            if dst_sid == src.sid {
+                let s = st.sessions.get_mut(&src.sid).ok_or("session gone")?;
+                let to = dst_idx.unwrap_or(s.windows.len() - 1).min(s.windows.len() - 1);
+                move_window_within(s, src.win, to);
+            } else {
+                let s = st.sessions.get_mut(&src.sid).ok_or("session gone")?;
+                let win = s.remove_window(src.win).ok_or("window gone")?;
+                if s.windows.is_empty() {
+                    st.sessions.remove(&src.sid);
+                }
+                let d = st.sessions.get_mut(&dst_sid).ok_or("target session gone")?;
+                let win = d.adopt_window(win);
+                let at = dst_idx.unwrap_or(d.windows.len()).min(d.windows.len());
+                d.windows.insert(at, win);
+                // Keep the destination's current window current.
+                if at <= d.active_window && d.windows.len() > 1 {
+                    d.active_window += 1;
+                }
+                d.reflow(at);
+            }
+        }
+        Command::SwapWindow { source, target } => {
+            let a = resolve_window(st, ctx, source.as_deref())?;
+            let b = resolve_window(st, ctx, Some(target.as_deref().ok_or("swap-window: give a target (-t)")?))?;
+            if a.sid != b.sid {
+                return Err("swap-window across sessions isn't supported yet".into());
+            }
+            let s = st.sessions.get_mut(&a.sid).ok_or("session gone")?;
+            s.windows.swap(a.win, b.win);
+            // The current window follows the swap, as in tmux.
+            if s.active_window == a.win {
+                s.active_window = b.win;
+            } else if s.active_window == b.win {
+                s.active_window = a.win;
+            }
+        }
+        Command::NewSession { name, detached, window_name, cwd, command } => {
+            if let Some(n) = &name
+                && st.sessions.values().any(|s| &s.name == n)
+            {
+                return Err(format!("duplicate session: {n}"));
+            }
+            let (cols, rows) = match cs.attached_session {
+                Some(_) => (cs.cols, cs.rows.saturating_sub(1)),
+                None => st.sessions.get(&ctx.sid).map(|s| s.area).unwrap_or((80, 23)),
+            };
+            let cwd = cwd.map(|c| expand(st, ctx, &c));
+            while st.sessions.contains_key(&SessionId(st.next_session_id)) {
+                st.next_session_id += 1;
+            }
+            let sid = SessionId(st.next_session_id);
+            st.next_session_id += 1;
+            let name = name.unwrap_or_else(|| format!("vtx-{}", sid.0));
+            let pane = Pane::spawn_with(PaneId(0), cols, rows, &shell, cwd.as_deref(), command.as_deref())
+                .map_err(|e| e.to_string())?;
+            let mut session = Session::new(sid, name, pane);
+            session.area = (cols, rows);
+            session.windows[0].name = window_name.unwrap_or_else(|| {
+                basename(command.as_deref().and_then(|c| c.split_whitespace().next()).unwrap_or(&shell))
+            });
+            st.sessions.insert(sid, session);
+            hook(st, cs, HookEvent::SessionCreate, sid, PaneId(0));
+            if !detached && cs.attached_session.is_some() {
+                switch_to(st, cs, sid);
+            }
+        }
+        Command::SwitchClient { target, next, previous, last } => {
+            let current = cs.attached_session.ok_or("switch-client needs an attached client (key binding or prompt)")?;
+            let mut ids: Vec<SessionId> = st.sessions.keys().copied().collect();
+            ids.sort_by_key(|s| s.0);
+            let pos = ids.iter().position(|s| *s == current).unwrap_or(0);
+            let sid = if next {
+                ids[(pos + 1) % ids.len()]
+            } else if previous {
+                ids[(pos + ids.len() - 1) % ids.len()]
+            } else if last {
+                cs.last_session.filter(|s| st.sessions.contains_key(s)).ok_or("no last session")?
+            } else {
+                let t = target.as_deref().ok_or("switch-client: give a target (-t)")?;
+                let t = resolve_window(st, ctx, Some(&if t.contains(':') || t.starts_with('%') { t.to_string() } else { format!("{t}:") }))?;
+                let s = st.sessions.get_mut(&t.sid).ok_or("session gone")?;
+                s.active_window = t.win;
+                s.windows[t.win].focused_pane = t.pane;
+                t.sid
+            };
+            switch_to(st, cs, sid);
+        }
         Command::Widget { kind } => {
             via_msg(st, cs, ctx, false, ClientMsg::Widget { kind })?;
         }
@@ -746,10 +909,38 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
         Command::DetachClient
         | Command::CopyMode
         | Command::CommandPrompt { .. }
+        | Command::ChooseTree { .. }
         | Command::FindPrompt
         | Command::ShowSettings => unreachable!("client-side"),
     }
     Ok(())
+}
+
+/// Attach the client to another session, sized to the client's terminal.
+fn switch_to(st: &mut ServerState, cs: &mut ClientState, sid: SessionId) {
+    if cs.attached_session == Some(sid) {
+        return;
+    }
+    cs.last_session = cs.attached_session;
+    cs.attached_session = Some(sid);
+    cs.scroll_offset = 0;
+    if let Some(s) = st.sessions.get_mut(&sid) {
+        s.area = (cs.cols, cs.rows.saturating_sub(1));
+        s.reflow_active();
+    }
+}
+
+/// Move window `from` to position `to` in the same session, keeping the
+/// active and last windows pointing at the same windows.
+fn move_window_within(s: &mut Session, from: usize, to: usize) {
+    let mut order: Vec<usize> = (0..s.windows.len()).collect();
+    let moved = order.remove(from);
+    order.insert(to, moved);
+    let mut old: Vec<Option<Window>> = std::mem::take(&mut s.windows).into_iter().map(Some).collect();
+    s.windows = order.iter().map(|i| old[*i].take().expect("each index once")).collect();
+    let new_pos = |i: usize| order.iter().position(|o| *o == i).unwrap_or(0);
+    s.active_window = new_pos(s.active_window);
+    s.last_window = s.last_window.map(new_pos);
 }
 
 fn pane(st: &ServerState, ctx: Ctx) -> Result<&Pane, String> {
@@ -810,7 +1001,8 @@ mod tests {
         s.windows[0].name = "code".into();
         s.windows[0].focused_pane = PaneId(1);
         st.sessions.insert(SessionId(0), s);
-        let cs = ClientState { attached_session: Some(SessionId(0)), cols: 80, rows: 24, scroll_offset: 0, peer_pid: None };
+        st.next_session_id = 1;
+        let cs = ClientState { attached_session: Some(SessionId(0)), cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None };
         (st, cs)
     }
 
@@ -915,11 +1107,81 @@ mod tests {
     }
 
     #[test]
+    fn break_and_join_pane() {
+        let (mut st, mut cs) = setup();
+        // %2 becomes its own window and is focused there.
+        ok(&mut st, &mut cs, "break-pane -s %2 -n solo");
+        let s = &st.sessions[&SessionId(0)];
+        assert_eq!(s.windows.len(), 3);
+        assert_eq!(s.windows[0].layout.pane_ids(), vec![PaneId(1)]);
+        assert_eq!(s.windows[2].name, "solo");
+        assert_eq!(s.active_window, 2);
+        assert_eq!(s.windows[0].panes[&PaneId(1)].parser.grid.cols, 80, "window 0 reflowed to full width");
+        assert_eq!(err(&mut st, &mut cs, "break-pane -s %3"), "can't break with only one pane");
+        // Bring it back next to %1; its now-empty window goes away.
+        ok(&mut st, &mut cs, "join-pane -h -s %2 -t %1");
+        let s = &st.sessions[&SessionId(0)];
+        assert_eq!(s.windows.len(), 2);
+        assert_eq!(s.windows[0].layout.pane_ids(), vec![PaneId(1), PaneId(2)]);
+        assert_eq!(s.active_window, 0);
+        assert_eq!(s.windows[0].focused_pane, PaneId(2));
+    }
+
+    #[test]
+    fn panes_and_windows_move_between_sessions() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "new-session -d -s other");
+        // other has pane %0; moving %1 there gives it a fresh id (%1 in
+        // "other"'s id space) and keeps it alive.
+        let pid = st.sessions[&SessionId(0)].windows[0].panes[&PaneId(1)].child_pid;
+        ok(&mut st, &mut cs, "join-pane -s main:0.0 -t other:0.0");
+        let other = st.sessions.values().find(|s| s.name == "other").unwrap();
+        assert_eq!(other.windows[0].layout.pane_ids().len(), 2);
+        let moved = other.windows[0].panes.values().find(|p| p.child_pid == pid).expect("moved pane kept its process");
+        assert_ne!(moved.id, PaneId(0));
+        // Move window 1 ("logs") of main to other, then swap it to the front.
+        ok(&mut st, &mut cs, "move-window -s main:1 -t other:");
+        ok(&mut st, &mut cs, "swap-window -s other:0 -t other:1");
+        let other = st.sessions.values().find(|s| s.name == "other").unwrap();
+        assert_eq!(other.windows[0].name, "logs");
+        assert_eq!(other.windows[0].layout.pane_ids(), vec![other.windows[0].focused_pane]);
+        assert_eq!(st.sessions[&SessionId(0)].windows.len(), 1);
+    }
+
+    #[test]
+    fn move_window_within_session_reorders() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "new-window -d -n third");
+        ok(&mut st, &mut cs, "move-window -s 2 -t 0");
+        let names: Vec<_> = st.sessions[&SessionId(0)].windows.iter().map(|w| w.name.clone()).collect();
+        assert_eq!(names, vec!["third", "code", "logs"]);
+        assert_eq!(st.sessions[&SessionId(0)].active_window, 1, "still on 'code'");
+    }
+
+    #[test]
+    fn switch_client_and_new_session() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "new-session -s second");
+        let second = find_session(&st, "second").unwrap();
+        assert_eq!(cs.attached_session, Some(second));
+        ok(&mut st, &mut cs, "switch-client -l");
+        assert_eq!(cs.attached_session, Some(SessionId(0)));
+        ok(&mut st, &mut cs, "switch-client -t second");
+        assert_eq!(cs.attached_session, Some(second));
+        ok(&mut st, &mut cs, "switch-client -t main:logs");
+        assert_eq!(cs.attached_session, Some(SessionId(0)));
+        assert_eq!(st.sessions[&SessionId(0)].active_window, 1);
+        assert_eq!(err(&mut st, &mut cs, "new-session -s second"), "duplicate session: second");
+        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None };
+        assert!(err(&mut st, &mut cli, "switch-client -n").contains("attached client"));
+    }
+
+    #[test]
     fn unattached_client_uses_pane_of_calling_process() {
         let (mut st, _) = setup();
         // Pretend the CLI was launched from inside %3's process tree.
         let pid = st.sessions[&SessionId(0)].windows[1].panes[&PaneId(3)].child_pid.unwrap();
-        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: Some(pid) };
+        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: Some(pid), last_session: None };
         assert_eq!(ok(&mut st, &mut cli, "display-message '#{pane_id}'"), vec!["%3"]);
     }
 }

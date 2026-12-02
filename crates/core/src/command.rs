@@ -222,6 +222,12 @@ pub enum Command {
     ListWindows { target: Option<String> },
     ListPanes { target: Option<String> },
     ListCommands,
+    BreakPane { detached: bool, name: Option<String>, source: Option<String> },
+    JoinPane { horizontal: bool, detached: bool, source: Option<String>, target: Option<String> },
+    MoveWindow { source: Option<String>, target: Option<String> },
+    SwapWindow { source: Option<String>, target: Option<String> },
+    NewSession { name: Option<String>, detached: bool, window_name: Option<String>, cwd: Option<String>, command: Option<String> },
+    SwitchClient { target: Option<String>, next: bool, previous: bool, last: bool },
     // vtx extensions
     Widget { kind: String },
     SetTheme { name: String },
@@ -229,6 +235,9 @@ pub enum Command {
     DetachClient,
     CopyMode,
     CommandPrompt { prompt: Option<String>, initial: Option<String>, template: Option<String> },
+    /// Interactive session/window tree. `windows_expanded` (`-w`) starts with
+    /// every session's windows shown; `-s` starts collapsed.
+    ChooseTree { windows_expanded: bool },
     FindPrompt,
     ShowSettings,
 }
@@ -242,6 +251,7 @@ impl Command {
             Command::DetachClient
                 | Command::CopyMode
                 | Command::CommandPrompt { .. }
+                | Command::ChooseTree { .. }
                 | Command::FindPrompt
                 | Command::ShowSettings
         )
@@ -251,12 +261,15 @@ impl Command {
 /// Canonical command names with their tmux aliases, for `list-commands` and
 /// error messages.
 pub const COMMANDS: &[(&str, &[&str], &str)] = &[
+    ("break-pane", &["breakp"], "[-d] [-n window-name] [-s src-pane]"),
+    ("choose-tree", &[], "[-s|-w]"),
     ("command-prompt", &[], "[-p prompt] [-I initial] [template]"),
     ("copy-mode", &[], ""),
     ("detach-client", &["detach"], ""),
     ("display-message", &["display"], "[-p] [-t target-pane] message"),
     ("display-popup", &["popup"], "[-C] [command]"),
     ("find", &["search"], ""),
+    ("join-pane", &["joinp", "move-pane", "movep"], "[-dhv] [-s src-pane] [-t dst-pane]"),
     ("kill-pane", &["killp"], "[-t target-pane]"),
     ("kill-server", &[], ""),
     ("kill-session", &[], "[-t target-session]"),
@@ -266,6 +279,8 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("list-panes", &["lsp"], "[-t target-window]"),
     ("list-sessions", &["ls"], ""),
     ("list-windows", &["lsw"], "[-t target-session]"),
+    ("move-window", &["movew"], "[-s src-window] [-t dst-window]"),
+    ("new-session", &["new"], "[-d] [-s name] [-n window-name] [-c dir] [command]"),
     ("new-window", &["neww"], "[-d] [-n name] [-c dir] [command]"),
     ("next-layout", &["nextl"], ""),
     ("next-window", &["next"], ""),
@@ -285,6 +300,8 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("source-file", &["source"], "[path]"),
     ("split-window", &["splitw"], "[-dhv] [-c dir] [-t target-pane] [command]"),
     ("swap-pane", &["swapp"], "[-LRUD]"),
+    ("swap-window", &["swapw"], "[-s src-window] [-t dst-window]"),
+    ("switch-client", &["switchc"], "[-lnp] [-t target-session]"),
     ("widget", &[], "cpu|mem|disk|net|sysinfo"),
 ];
 
@@ -397,6 +414,40 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
         "list-windows" => Command::ListWindows { target: p("a", "tF")?.value('t') },
         "list-panes" => Command::ListPanes { target: p("as", "tF")?.value('t') },
         "list-commands" => Command::ListCommands,
+        "break-pane" => {
+            let a = p("dP", "nstF")?;
+            Command::BreakPane { detached: a.has('d'), name: a.value('n'), source: a.value('s') }
+        }
+        "join-pane" => {
+            let a = p("bdfhv", "lpst")?;
+            Command::JoinPane { horizontal: a.has('h'), detached: a.has('d'), source: a.value('s'), target: a.value('t') }
+        }
+        "move-window" => {
+            let a = p("abdkr", "st")?;
+            Command::MoveWindow { source: a.value('s'), target: a.value('t') }
+        }
+        "swap-window" => {
+            let a = p("d", "st")?;
+            Command::SwapWindow { source: a.value('s'), target: a.value('t') }
+        }
+        "new-session" => {
+            let a = p("dAEPX", "cnstxyFfe")?;
+            Command::NewSession {
+                name: a.value('s'),
+                detached: a.has('d'),
+                window_name: a.value('n'),
+                cwd: a.value('c'),
+                command: a.rest(),
+            }
+        }
+        "switch-client" => {
+            let a = p("lnprEZ", "ctTO")?;
+            Command::SwitchClient { target: a.value('t'), next: a.has('n'), previous: a.has('p'), last: a.has('l') }
+        }
+        "choose-tree" => {
+            let a = p("sGNrwZ", "fFKO")?;
+            Command::ChooseTree { windows_expanded: a.has('w') }
+        }
         "widget" => Command::Widget { kind: need(&p("", "")?, "widget kind")? },
         "set-theme" => Command::SetTheme { name: need(&p("", "")?, "theme name")? },
         "detach-client" => Command::DetachClient,

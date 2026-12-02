@@ -28,6 +28,8 @@ struct ClientState {
     /// PID of the connecting process (SO_PEERCRED), used to find the pane a
     /// `vtx <command>` was typed in.
     peer_pid: Option<u32>,
+    /// Session this client was attached to before its last `switch-client`.
+    last_session: Option<SessionId>,
 }
 
 /// Shared server state behind a mutex.
@@ -189,6 +191,7 @@ async fn handle_client(
         rows: 24,
         scroll_offset: 0,
         peer_pid,
+        last_session: None,
     };
 
     // Re-render this client whenever any session drains output.

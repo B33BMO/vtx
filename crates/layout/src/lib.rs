@@ -423,6 +423,22 @@ impl LayoutNode {
     }
 
     /// List all pane IDs in the layout.
+    /// Rename pane ids throughout the tree (used when panes move to another
+    /// session, whose id space is separate). Ids missing from `map` are kept.
+    pub fn remap_ids(&mut self, map: &std::collections::HashMap<PaneId, PaneId>) {
+        match self {
+            LayoutNode::Pane(id) => {
+                if let Some(new) = map.get(id) {
+                    *id = *new;
+                }
+            }
+            LayoutNode::Split { first, second, .. } => {
+                first.remap_ids(map);
+                second.remap_ids(map);
+            }
+        }
+    }
+
     pub fn pane_ids(&self) -> Vec<PaneId> {
         match self {
             LayoutNode::Pane(id) => vec![*id],

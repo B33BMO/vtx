@@ -124,10 +124,16 @@ impl Session {
     /// left. Dropping the pane kills and reaps its child. Returns true if the
     /// window was removed; the caller decides what an empty session means.
     pub fn remove_pane(&mut self, win_idx: usize, pane: PaneId) -> bool {
-        let Some(win) = self.windows.get_mut(win_idx) else {
-            return false;
-        };
-        win.panes.remove(&pane);
+        // Dropping the taken pane kills its child.
+        self.take_pane(win_idx, pane).is_some_and(|(_, window_removed)| window_removed)
+    }
+
+    /// Like `remove_pane`, but hands the pane back instead of killing it, so
+    /// it can be moved elsewhere (`break-pane`, `join-pane`). Returns the pane
+    /// and whether its window was removed.
+    pub fn take_pane(&mut self, win_idx: usize, pane: PaneId) -> Option<(Pane, bool)> {
+        let win = self.windows.get_mut(win_idx)?;
+        let taken = win.panes.remove(&pane)?;
         if win.popup.is_some_and(|(id, _)| id == pane) {
             win.popup = None;
         }
@@ -139,7 +145,7 @@ impl Session {
         if ids.contains(&pane) {
             if ids.len() == 1 {
                 self.remove_window(win_idx);
-                return true;
+                return Some((taken, true));
             }
             win.layout.remove(pane);
         }
@@ -148,22 +154,49 @@ impl Session {
         {
             win.focused_pane = *first;
         }
-        false
+        Some((taken, false))
+    }
+
+    /// Move `pane` into this session's id space: give it a fresh id and
+    /// return the pane with its new id.
+    pub fn adopt_pane(&mut self, mut pane: Pane) -> Pane {
+        pane.id = self.alloc_pane_id();
+        pane
+    }
+
+    /// Add a window whose panes came from another session, re-numbering its
+    /// panes into this session's id space.
+    pub fn adopt_window(&mut self, mut win: Window) -> Window {
+        let mut map = std::collections::HashMap::new();
+        let old: Vec<PaneId> = win.panes.keys().copied().collect();
+        let mut panes = HashMap::new();
+        for id in old {
+            let p = self.adopt_pane(win.panes.remove(&id).expect("listed"));
+            map.insert(id, p.id);
+            panes.insert(p.id, p);
+        }
+        win.panes = panes;
+        win.layout.remap_ids(&map);
+        win.focused_pane = map.get(&win.focused_pane).copied().unwrap_or(win.focused_pane);
+        win.zoomed_pane = win.zoomed_pane.and_then(|z| map.get(&z).copied());
+        win.popup = win.popup.and_then(|(id, r)| map.get(&id).map(|n| (*n, r)));
+        win
     }
 
     /// Remove a window, keeping `active_window` pointing at the same window
     /// (or its nearest neighbour if it was the one removed).
-    pub fn remove_window(&mut self, win_idx: usize) {
+    pub fn remove_window(&mut self, win_idx: usize) -> Option<Window> {
         if win_idx >= self.windows.len() {
-            return;
+            return None;
         }
-        self.windows.remove(win_idx);
+        let win = self.windows.remove(win_idx);
         if win_idx < self.active_window {
             self.active_window -= 1;
         }
         if self.active_window >= self.windows.len() {
             self.active_window = self.windows.len().saturating_sub(1);
         }
+        Some(win)
     }
 
     /// Resize every tiled pane of the active window to its layout rect.
