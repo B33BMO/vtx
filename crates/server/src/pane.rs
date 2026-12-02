@@ -276,7 +276,7 @@ impl Pane {
     pub fn drain_output(&mut self) -> bool {
         match &mut self.backend {
             PaneBackend::Pty {
-                writer, pty_rx, ..
+                writer, pty_rx, child, ..
             } => {
                 let mut got_data = false;
                 loop {
@@ -285,7 +285,17 @@ impl Pane {
                             self.parser.process(&data);
                             got_data = true;
                         }
-                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            // The reader only hits EOF once every holder of the
+                            // slave closes it, so a backgrounded job can keep a
+                            // pane alive after its shell exits. Treat the shell
+                            // exiting as the pane dying, like tmux does — but
+                            // only once its last output has been drained.
+                            if !got_data && matches!(child.try_wait(), Ok(Some(_))) {
+                                self.dead = true;
+                            }
+                            break;
+                        }
                         Err(mpsc::TryRecvError::Disconnected) => {
                             self.dead = true;
                             break;

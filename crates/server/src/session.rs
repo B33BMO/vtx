@@ -26,6 +26,10 @@ pub struct Session {
     pub active_window: usize,
     next_pane_id: u32,
     pub created: u64,
+    /// Size of the pane area (excluding the status bar) as last seen by an
+    /// attached client. Used to reflow when panes change without a client
+    /// request in hand (e.g. a shell exiting on its own).
+    pub area: (u16, u16),
 }
 
 impl Session {
@@ -56,6 +60,7 @@ impl Session {
             active_window: 0,
             next_pane_id: pane_id.0 + 1,
             created: now,
+            area: (80, 23),
         }
     }
 
@@ -100,6 +105,65 @@ impl Session {
             rows,
         };
         self.active_window().layout.resolve(area)
+    }
+
+    /// Remove `pane` from window `win_idx`, collapsing its split, fixing up
+    /// focus/zoom/popup, and dropping the window if it has no tiled panes
+    /// left. Dropping the pane kills and reaps its child. Returns true if the
+    /// window was removed; the caller decides what an empty session means.
+    pub fn remove_pane(&mut self, win_idx: usize, pane: PaneId) -> bool {
+        let Some(win) = self.windows.get_mut(win_idx) else {
+            return false;
+        };
+        win.panes.remove(&pane);
+        if win.popup.is_some_and(|(id, _)| id == pane) {
+            win.popup = None;
+        }
+        if win.zoomed_pane == Some(pane) {
+            win.zoomed_pane = None;
+        }
+
+        let ids = win.layout.pane_ids();
+        if ids.contains(&pane) {
+            if ids.len() == 1 {
+                self.remove_window(win_idx);
+                return true;
+            }
+            win.layout.remove(pane);
+        }
+        if win.focused_pane == pane || !win.panes.contains_key(&win.focused_pane) {
+            if let Some(first) = win.layout.pane_ids().first() {
+                win.focused_pane = *first;
+            }
+        }
+        false
+    }
+
+    /// Remove a window, keeping `active_window` pointing at the same window
+    /// (or its nearest neighbour if it was the one removed).
+    pub fn remove_window(&mut self, win_idx: usize) {
+        if win_idx >= self.windows.len() {
+            return;
+        }
+        self.windows.remove(win_idx);
+        if win_idx < self.active_window {
+            self.active_window -= 1;
+        }
+        if self.active_window >= self.windows.len() {
+            self.active_window = self.windows.len().saturating_sub(1);
+        }
+    }
+
+    /// Resize every tiled pane of the active window to its layout rect.
+    pub fn reflow_active(&mut self) {
+        let (cols, rows) = self.area;
+        let rects = self.resolve_layout(cols, rows);
+        let win = self.active_window_mut();
+        for (pid, rect) in &rects {
+            if let Some(pane) = win.panes.get_mut(pid) {
+                let _ = pane.resize(rect.cols, rect.rows);
+            }
+        }
     }
 
     /// Total number of panes across all windows.

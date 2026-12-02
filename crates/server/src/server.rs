@@ -71,6 +71,13 @@ impl VtxServer {
     }
 
     pub async fn run(self) -> vtx_core::Result<()> {
+        // Detach from the launching terminal's session. The client auto-spawns
+        // us, so without this we'd share its controlling tty and get SIGHUP'd
+        // (taking every session with us) when that terminal window closes.
+        // Fails harmlessly when already a process-group leader, i.e. when run
+        // by hand as `vtx server` in the foreground.
+        let _ = nix::unistd::setsid();
+
         let socket_path = {
             let state = self.state.lock().await;
             state.config.socket_path.clone()
@@ -112,7 +119,8 @@ impl VtxServer {
             loop {
                 interval.tick().await;
                 let mut st = drain_state.lock().await;
-                let drained = drain_all_sessions(&mut st);
+                let mut drained = drain_all_sessions(&mut st);
+                drained |= reap_dead_panes(&mut st);
                 let now = std::time::Instant::now();
                 let done = st.animations.prune(now);
                 for kind in &done {
@@ -219,11 +227,16 @@ async fn handle_client(
                             json
                         })
                     };
-                    if let Some(json) = json {
-                        let mut w = writer.lock().await;
-                        if w.write_all(json.as_bytes()).await.is_err() {
-                            break;
-                        }
+                    let json = json.unwrap_or_else(|| {
+                        // Session ended underneath us (its last pane exited).
+                        cs.attached_session = None;
+                        let mut json = serde_json::to_string(&ServerMsg::Detached).unwrap();
+                        json.push('\n');
+                        json
+                    });
+                    let mut w = writer.lock().await;
+                    if w.write_all(json.as_bytes()).await.is_err() {
+                        break;
                     }
                 }
             }
@@ -233,7 +246,11 @@ async fn handle_client(
                     Some(msg) => {
                         let response = {
                             let mut st = state.lock().await;
-                            handle_message(&mut st, &mut cs, msg)
+                            let response = handle_message(&mut st, &mut cs, msg);
+                            if let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get_mut(&sid)) {
+                                session.area = (cs.cols, cs.rows.saturating_sub(1));
+                            }
+                            response
                         };
 
                         let is_shutdown = matches!(response, ServerMsg::ServerShutdown);
@@ -271,9 +288,11 @@ fn handle_message(
         ClientMsg::NewSession { name } => {
             let session_name = name.clone().unwrap_or_else(|| format!("vtx-{}", st.next_session_id));
 
-            // Try to auto-restore a saved session with this name
+            // Auto-restore a saved session, but only when the user named it.
+            // Auto-generated names (vtx-N) get reused across server restarts,
+            // so restoring them would resurrect some unrelated old layout.
             let saved_path = sessions_dir().join(format!("{}.json", session_name));
-            if saved_path.exists() {
+            if name.is_some() && saved_path.exists() {
                 info!("Found saved session '{}', restoring...", session_name);
                 match restore_session_from_disk(st, cs, &session_name) {
                     Ok(msg) => return msg,
@@ -1265,12 +1284,13 @@ fn process_plugin_actions(
                 if let Some(sid) = cs.attached_session {
                     if let Some(session) = st.sessions.get_mut(&sid) {
                         let target = session.active_window().focused_pane;
-                        let win = session.active_window_mut();
-                        win.panes.remove(&target);
-                        if !win.panes.is_empty() {
-                            win.layout.remove(target);
-                            let first = *win.panes.keys().next().unwrap();
-                            win.focused_pane = first;
+                        let wi = session.active_window;
+                        session.remove_pane(wi, target);
+                        if session.windows.is_empty() {
+                            st.sessions.remove(&sid);
+                            cs.attached_session = None;
+                        } else {
+                            session.reflow_active();
                         }
                     }
                 }
@@ -1886,6 +1906,47 @@ fn drain_all_sessions(state: &mut ServerState) -> bool {
     any_output
 }
 
+/// Remove panes whose process has exited, collapsing their splits and tearing
+/// down windows and sessions that end up empty. Returns true if anything was
+/// removed so attached clients re-render (or learn their session is gone).
+fn reap_dead_panes(state: &mut ServerState) -> bool {
+    let mut dead: Vec<(SessionId, usize, PaneId)> = Vec::new();
+    for (sid, session) in &state.sessions {
+        for (wi, win) in session.windows.iter().enumerate() {
+            for (pid, pane) in &win.panes {
+                if pane.dead {
+                    dead.push((*sid, wi, *pid));
+                }
+            }
+        }
+    }
+    if dead.is_empty() {
+        return false;
+    }
+
+    // Remove from the highest window index down so earlier indices stay valid
+    // when a window is dropped.
+    dead.sort_by(|a, b| b.1.cmp(&a.1));
+    for (sid, wi, pid) in dead {
+        // Notify plugins. There's no client context to apply their actions
+        // against here, so they're dropped.
+        let _ = state.plugins.dispatch_hook(HookEvent::PaneClose, &HookContext {
+            pane_id: Some(pid.0),
+            session_id: Some(sid.0),
+            ..Default::default()
+        });
+        let Some(session) = state.sessions.get_mut(&sid) else { continue };
+        session.remove_pane(wi, pid);
+        if session.windows.is_empty() {
+            info!("Session '{}' ended: last pane exited", session.name);
+            state.sessions.remove(&sid);
+        } else {
+            session.reflow_active();
+        }
+    }
+    true
+}
+
 /// Get a path under `~/.config/vtx/<subdir>`.
 fn dirs_path(subdir: &str) -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
@@ -1930,5 +1991,77 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(drained, "echo output should have been drained");
+    }
+
+    /// Drain + reap until `done` holds or 2s pass.
+    fn tick_until(state: &mut ServerState, done: impl Fn(&ServerState) -> bool) -> bool {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            drain_all_sessions(state);
+            reap_dead_panes(state);
+            if done(state) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// A pane whose process exits is removed and its split collapses, leaving
+    /// the surviving pane focused and sized to the whole area.
+    #[test]
+    fn exited_pane_is_reaped_and_split_collapses() {
+        let mut state = ServerState::new(Config::default());
+        let sid = SessionId(1);
+        let keep = crate::pane::Pane::spawn(PaneId(1), 40, 10, "/bin/cat").unwrap();
+        let mut session = Session::new(sid, "s".into(), keep);
+        session.area = (80, 23);
+        let gone = session
+            .split_pane(PaneId(1), vtx_layout::SplitDir::Horizontal, "/bin/true", 40, 23)
+            .unwrap();
+        state.sessions.insert(sid, session);
+
+        assert!(tick_until(&mut state, |st| {
+            !st.sessions[&sid].active_window().panes.contains_key(&gone)
+        }), "exited pane should be reaped");
+
+        let win = state.sessions[&sid].active_window();
+        assert_eq!(win.layout.pane_ids(), vec![PaneId(1)]);
+        assert_eq!(win.focused_pane, PaneId(1));
+        let grid = &win.panes[&PaneId(1)].parser.grid;
+        assert_eq!((grid.cols, grid.rows), (80, 23));
+    }
+
+    /// When the last pane of the last window exits, the session is removed.
+    #[test]
+    fn session_ends_when_last_pane_exits() {
+        let mut state = ServerState::new(Config::default());
+        let pane = crate::pane::Pane::spawn(PaneId(1), 40, 10, "/bin/true").unwrap();
+        state.sessions.insert(SessionId(1), Session::new(SessionId(1), "s".into(), pane));
+        assert!(tick_until(&mut state, |st| st.sessions.is_empty()));
+    }
+
+    /// Removing the only pane in a non-active, earlier window drops that
+    /// window and keeps the active window index pointing at the same window.
+    #[test]
+    fn removing_earlier_window_keeps_active_window() {
+        let p1 = crate::pane::Pane::spawn(PaneId(1), 40, 10, "/bin/cat").unwrap();
+        let mut session = Session::new(SessionId(1), "s".into(), p1);
+        let p2 = crate::pane::Pane::spawn(PaneId(2), 40, 10, "/bin/cat").unwrap();
+        session.windows.push(crate::session::Window {
+            name: "two".into(),
+            layout: vtx_layout::LayoutNode::single(PaneId(2)),
+            panes: std::collections::HashMap::from([(PaneId(2), p2)]),
+            focused_pane: PaneId(2),
+            zoomed_pane: None,
+            popup: None,
+            current_preset: None,
+        });
+        session.active_window = 1;
+        assert!(session.remove_pane(0, PaneId(1)));
+        assert_eq!(session.windows.len(), 1);
+        assert_eq!(session.active_window, 0);
+        assert_eq!(session.active_window().name, "two");
     }
 }
