@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 vtx-core = { workspace = true }
 vtx-terminal = { workspace = true }
+unicode-width = { workspace = true }
 vtx-layout = { workspace = true }
 vtx-plugin = { path = "../plugin" }
 tokio = { workspace = true }

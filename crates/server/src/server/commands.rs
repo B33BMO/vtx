@@ -411,7 +411,7 @@ fn via_msg(st: &mut ServerState, cs: &mut ClientState, ctx: Ctx, restore: bool, 
             (a.0, a.1 + 1)
         }
     };
-    let mut tmp = ClientState { attached_session: Some(ctx.sid), cols, rows, scroll_offset: 0, peer_pid: None, last_session: None };
+    let mut tmp = ClientState { attached_session: Some(ctx.sid), cols, rows, scroll_offset: 0, peer_pid: None, last_session: None, copy: None, pending_clipboard: None };
     let reply = handle_message(st, &mut tmp, msg);
 
     if restore
@@ -674,7 +674,26 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             };
             via_msg(st, cs, ctx, false, msg)?;
         }
-        Command::SendKeys { target, literal, keys } => {
+        Command::SendKeys { copy_command: true, keys, .. } => {
+            let (cmd, arg) = keys.split_first().ok_or("send-keys -X: missing command")?;
+            let arg = (!arg.is_empty()).then(|| arg.join(" "));
+            copy_command(st, cs, cmd, arg.as_deref())?;
+        }
+        Command::CopyMode { page_up, exit_at_bottom } => {
+            let sid = cs.attached_session.ok_or("copy-mode needs an attached client (key binding or prompt)")?;
+            let s = st.sessions.get(&sid).ok_or("session gone")?;
+            let w = s.active_window();
+            let id = w.focused_pane;
+            let grid = &w.panes.get(&id).ok_or("pane gone")?.parser.grid;
+            if cs.copy.as_ref().is_none_or(|c| c.pane != id) {
+                cs.copy = Some(crate::copy_mode::CopyMode::new(id, grid, exit_at_bottom));
+            }
+            cs.scroll_offset = 0;
+            if page_up {
+                copy_command(st, cs, "page-up", None)?;
+            }
+        }
+        Command::SendKeys { target, literal, keys, .. } => {
             let t = resolve_pane(st, ctx, target.as_deref())?;
             let p = pane_mut(st, t)?;
             let app_cursor = p.parser.grid.application_cursor_keys;
@@ -997,7 +1016,6 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
         | Command::SaveBuffer { .. }
         | Command::LoadBuffer { .. } => unreachable!("handled above"),
         Command::DetachClient
-        | Command::CopyMode
         | Command::CommandPrompt { .. }
         | Command::ChooseTree { .. }
         | Command::ChooseBuffer
@@ -1007,11 +1025,47 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
     Ok(())
 }
 
+/// Run a copy-mode command (`send-keys -X ...`) for this client, acting on
+/// the outcome: copies go to a new paste buffer and the client's clipboard.
+pub(super) fn copy_command(st: &mut ServerState, cs: &mut ClientState, cmd: &str, arg: Option<&str>) -> Result<(), String> {
+    let sid = cs.attached_session.ok_or("not attached")?;
+    let cm = cs.copy.as_mut().ok_or("not in copy mode")?;
+    let grid = st
+        .sessions
+        .get(&sid)
+        .map(|s| s.active_window())
+        .and_then(|w| w.panes.get(&cm.pane))
+        .map(|p| &p.parser.grid);
+    let Some(grid) = grid else {
+        cs.copy = None;
+        return Err("copy-mode pane is gone".into());
+    };
+    use crate::copy_mode::Outcome;
+    match cm.apply(grid, cmd, arg)? {
+        Outcome::Stay => {}
+        Outcome::Exit => cs.copy = None,
+        Outcome::Copy { text, exit } => {
+            st.buffers.set(None, &text, false);
+            cs.pending_clipboard = Some(text);
+            if exit {
+                cs.copy = None;
+            }
+        }
+        Outcome::Message(m) => {
+            if let Some(s) = st.sessions.get_mut(&sid) {
+                s.show_message(m);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Attach the client to another session, sized to the client's terminal.
 fn switch_to(st: &mut ServerState, cs: &mut ClientState, sid: SessionId) {
     if cs.attached_session == Some(sid) {
         return;
     }
+    cs.copy = None;
     cs.last_session = cs.attached_session;
     cs.attached_session = Some(sid);
     cs.scroll_offset = 0;
@@ -1104,7 +1158,7 @@ mod tests {
         s.windows[0].focused_pane = PaneId(1);
         st.sessions.insert(SessionId(0), s);
         st.next_session_id = 1;
-        let cs = ClientState { attached_session: Some(SessionId(0)), cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None };
+        let cs = ClientState { attached_session: Some(SessionId(0)), cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None, copy: None, pending_clipboard: None };
         (st, cs)
     }
 
@@ -1319,7 +1373,7 @@ mod tests {
         assert_eq!(cs.attached_session, Some(SessionId(0)));
         assert_eq!(st.sessions[&SessionId(0)].active_window, 1);
         assert_eq!(err(&mut st, &mut cs, "new-session -s second"), "duplicate session: second");
-        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None };
+        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None, copy: None, pending_clipboard: None };
         assert!(err(&mut st, &mut cli, "switch-client -n").contains("attached client"));
     }
 
@@ -1328,7 +1382,7 @@ mod tests {
         let (mut st, _) = setup();
         // Pretend the CLI was launched from inside %3's process tree.
         let pid = st.sessions[&SessionId(0)].windows[1].panes[&PaneId(3)].child_pid.unwrap();
-        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: Some(pid), last_session: None };
+        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: Some(pid), last_session: None, copy: None, pending_clipboard: None };
         assert_eq!(ok(&mut st, &mut cli, "display-message '#{pane_id}'"), vec!["%3"]);
     }
 }

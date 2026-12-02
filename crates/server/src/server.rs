@@ -30,6 +30,10 @@ struct ClientState {
     peer_pid: Option<u32>,
     /// Session this client was attached to before its last `switch-client`.
     last_session: Option<SessionId>,
+    /// Copy mode, when this client is in it.
+    copy: Option<crate::copy_mode::CopyMode>,
+    /// Text copied since the last frame, to send for the client's clipboard.
+    pending_clipboard: Option<String>,
 }
 
 /// Shared server state behind a mutex.
@@ -202,6 +206,8 @@ async fn handle_client(
         scroll_offset: 0,
         peer_pid,
         last_session: None,
+        copy: None,
+        pending_clipboard: None,
     };
 
     // Re-render this client whenever any session drains output.
@@ -249,7 +255,8 @@ async fn handle_client(
                     let json = {
                         let st = state.lock().await;
                         st.sessions.get(&sid).map(|session| {
-                            let msg = build_render_msg_scrolled(session, cs.cols, cs.rows, cs.scroll_offset, &st.config, Some(&st.animations));
+                            let mut msg = build_render_msg_scrolled(session, cs.cols, cs.rows, cs.scroll_offset, &st.config, Some(&st.animations));
+                            apply_client_view(&st, &mut cs, &mut msg);
                             let mut json = serde_json::to_string(&msg).unwrap();
                             json.push('\n');
                             json
@@ -276,7 +283,8 @@ async fn handle_client(
                             let mut st = state.lock().await;
                             let is_command = matches!(msg, ClientMsg::Command { .. });
                             let is_typing = matches!(msg, ClientMsg::Input { .. } | ClientMsg::PaneInput { .. } | ClientMsg::ScrollBack { .. });
-                            let response = handle_message(&mut st, &mut cs, msg);
+                            let mut response = handle_message(&mut st, &mut cs, msg);
+                            apply_client_view(&st, &mut cs, &mut response);
                             if !is_typing {
                                 // Name new windows now rather than at the next refresh.
                                 refresh_window_names(&mut st);
@@ -534,6 +542,17 @@ fn handle_message(
             ServerMsg::Error { msg: "Pane not found".into() }
         }
         ClientMsg::Command { line } => commands::run(st, cs, &line),
+        ClientMsg::CopyKey { key } => {
+            if let Some((cmd, arg)) = crate::copy_mode::vi_key(&key)
+                && let Err(e) = commands::copy_command(st, cs, cmd, arg)
+            {
+                return ServerMsg::CommandResult { output: vec![], error: Some(e) };
+            }
+            match cs.attached_session.and_then(|sid| st.sessions.get(&sid)) {
+                Some(session) => build_render_msg(session, cs.cols, cs.rows, &st.config),
+                None => ServerMsg::Detached,
+            }
+        }
         ClientMsg::GetBuffers => ServerMsg::Buffers {
             list: st
                 .buffers
@@ -1666,6 +1685,8 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
             borders: vec![],
             status,
             total_rows,
+            copy_mode: false,
+            clipboard: None,
         };
     }
 
@@ -1774,6 +1795,8 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
         borders: border_data,
         status,
         total_rows,
+        copy_mode: false,
+        clipboard: None,
     }
 }
 
@@ -2063,6 +2086,44 @@ fn reap_dead_panes(state: &mut ServerState) -> bool {
         }
     }
     true
+}
+
+/// Finish a frame for one client: show its copy-mode view of the copied
+/// pane (cursor, selection, position indicator) and hand over any text it
+/// just copied. Drops copy mode if the pane went away, lost focus, or
+/// switched screens.
+fn apply_client_view(st: &ServerState, cs: &mut ClientState, msg: &mut ServerMsg) {
+    let ServerMsg::Render { panes, status, copy_mode, clipboard, .. } = msg else { return };
+    *clipboard = cs.pending_clipboard.take();
+    let Some(cm) = cs.copy.as_mut() else { return };
+    let pane = cs
+        .attached_session
+        .and_then(|sid| st.sessions.get(&sid))
+        .map(|s| s.active_window())
+        .filter(|w| w.focused_pane == cm.pane)
+        .and_then(|w| w.panes.get(&cm.pane))
+        .filter(|p| p.parser.grid.using_alt_screen == cm.alt);
+    let Some(pane) = pane else {
+        cs.copy = None;
+        return;
+    };
+    let grid = &pane.parser.grid;
+    cm.sync(grid);
+    if let Some(pr) = panes.iter_mut().find(|p| p.id == cm.pane) {
+        pr.content = cm.view(grid);
+        (pr.cursor_x, pr.cursor_y) = cm.cursor_in_view();
+        pr.cursor_visible = true;
+        // The mouse belongs to copy mode now, not the program.
+        pr.modes.mouse = vtx_core::ipc::MouseMode::Off;
+    }
+    status.left.push(StatusSegment {
+        text: format!(" {} ", cm.indicator(grid)),
+        fg: (0x1a, 0x1b, 0x26),
+        bg: (0xbb, 0x9a, 0xf7),
+        bold: true,
+        click: None,
+    });
+    *copy_mode = true;
 }
 
 /// Name automatically-named windows after their focused pane's foreground

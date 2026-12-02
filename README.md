@@ -39,7 +39,7 @@ If you're comfortable with tmux, you'll feel at home. If you've been frustrated 
 | **Status Bar** | Fully composable Lua-driven segments with per-segment fg/bg/bold, powerline separators, template variables (git, cpu, mem, time, cwd), clickable regions |
 | **Configuration** | Lua config (`~/.config/vtx/config.lua`), hot-reload (prefix+R or `vtx source`), tmux.conf import, 8 built-in themes |
 | **Rendering** | Double-buffered diff-only TTY renderer, optional GPU renderer (wgpu + winit), truecolor, unicode |
-| **Copy & Search** | Vim-style copy mode (hjkl, w/b, g/G, Ctrl-U/D, visual select, yank via OSC 52), incremental scrollback search |
+| **Copy & Search** | Vim-style copy mode over the full history: word motions, char/line/rectangle selection, `/` `?` `n` `N` search, wrapped lines rejoined, copies to paste buffers and the system clipboard |
 | **Plugins** | Lua and WASM plugins, auto-loaded from `~/.config/vtx/plugins/`, hook system for lifecycle events, custom commands |
 | **Session Persistence** | Auto-save on detach, manual save/restore (`vtx resurrect`), preserves window layout and pane working directories |
 | **SSH Panes** | `vtx ssh user@host` opens SSH directly in a pane |
@@ -190,7 +190,7 @@ When you run `vtx <command>` from inside a pane, vtx works out which pane you ty
 | `resize-pane` (`resizep`) | `-L/-R/-U/-D [amount]`, `-Z` zoom, `-t pane` |
 | `swap-pane` (`swapp`) | `-U/-D/-L/-R` |
 | `select-layout` (`selectl`) / `next-layout` | `even-horizontal`, `even-vertical`, `main-vertical`, `main-horizontal`, `tiled` |
-| `send-keys` (`send`) | `-t pane`, `-l` literal, keys like `Enter`, `C-c`, `M-x`, `Up`, `F5` |
+| `send-keys` (`send`) | `-t pane`, `-l` literal, keys like `Enter`, `C-c`, `M-x`, `Up`, `F5`; `-X cmd` runs a copy-mode command |
 | `display-message` (`display`) | `-p` print instead of showing in the status bar, `-t pane` |
 | `run-shell` (`run`) | `-b` background; last line of output shows in the status bar |
 | `display-popup` (`popup`) | `[command]`, `-C` close |
@@ -210,7 +210,8 @@ When you run `vtx <command>` from inside a pane, vtx works out which pane you ty
 | `save-buffer` (`saveb`) / `load-buffer` (`loadb`) | `-b name`, `path` (`-a` appends on save) |
 | `choose-tree` | `-s` sessions, `-w` windows |
 | `choose-buffer` | pick a buffer: `enter` pastes, `d` deletes |
-| `copy-mode`, `detach-client` (`detach`), `find`, `show-settings` | client-only: bindings and prompt |
+| `copy-mode` | `-u` start a page up, `-e` leave when scrolled to the bottom |
+| `detach-client` (`detach`), `find`, `show-settings` | client-only: bindings and prompt |
 | `widget`, `set-theme` | vtx extras: `widget cpu`, `set-theme Dracula` |
 
 **The chooser** (`prefix s` / `prefix w`, or `choose-tree`) lists every session and window over the current screen. As you move through it, vtx switches to the highlighted window for real, so the screen behind the list *is* the preview, at full size and live. `Enter` keeps it, and `Esc` puts every session back exactly as it was. Keys: `j/k` or arrows to move, `h/l` to fold/unfold, `0`-`9` to jump straight to a row, `x` to kill the selected window or session.
@@ -259,7 +260,7 @@ The default prefix key is **Ctrl-a** (like GNU screen). Press the prefix, releas
 | `d` | Detach from session |
 | `z` | Toggle zoom (fullscreen) |
 | `[` | Enter copy mode |
-| `/` | Search scrollback |
+| `/` | Search history (copy mode) |
 | `c` | New window (tab) |
 | `n` | Next window |
 | `p` | Previous window |
@@ -280,18 +281,29 @@ The default prefix key is **Ctrl-a** (like GNU screen). Press the prefix, releas
 
 ### Copy Mode (prefix + [)
 
-Enter copy mode to navigate scrollback with vim-like keys:
+Copy mode browses the focused pane's whole history (scrollback and screen) with a cursor. It runs on the server, so a selection can span any number of screens and stays put while new output arrives. Lines that wrapped because they were too long are copied back as one line.
 
 | Key | Action |
 |-----|--------|
-| `h` / `j` / `k` / `l` | Move cursor left / down / up / right |
-| `0` / `$` | Start / end of line |
-| `w` / `b` | Forward / backward word |
-| `g` / `G` | Top / bottom of scrollback |
-| `Ctrl-U` / `Ctrl-D` | Page up / page down |
-| `v` | Begin visual selection |
-| `y` | Yank selection to system clipboard (OSC 52) |
-| `q` / `Esc` | Exit copy mode |
+| `h` `j` `k` `l` / arrows | Move |
+| `w` / `b` / `e` | Next word / previous word / end of word |
+| `0` / `^` / `$` | Start of line / first non-blank / end of line |
+| `g` / `G` | Top / bottom of history |
+| `H` / `M` / `L` | Top / middle / bottom of the screen |
+| `Ctrl-U` / `Ctrl-D`, `Ctrl-B` / `Ctrl-F`, PgUp / PgDn | Half page / page up and down |
+| `Ctrl-Y` / `Ctrl-E`, mouse wheel | Scroll without moving the cursor |
+| `v` / `Space` | Start (or with `v`, cancel) a selection |
+| `V` | Select whole lines |
+| `Ctrl-V` | Rectangle selection |
+| `o` | Jump to the other end of the selection |
+| `y` / `Enter` | Copy the selection and leave copy mode |
+| `Y` | Copy the current line |
+| `/` / `?` | Search down / up (case-insensitive unless you type a capital) |
+| `n` / `N` | Repeat the search / repeat it the other way |
+| `Esc` | Clear the selection, or leave if there isn't one |
+| `q` | Leave copy mode |
+
+Copies go to a [paste buffer](#commands) and to your system clipboard (OSC 52, which also works over SSH). `prefix /` jumps straight into a search. The status bar shows `[COPY lines-up/history]`, plus `VISUAL` / `V-LINE` / `V-BLOCK` while selecting. Every action is also a command (`send-keys -X cursor-up`, `send-keys -X search-backward error`), and `copy-mode -u` starts a page up.
 
 ### Mouse
 

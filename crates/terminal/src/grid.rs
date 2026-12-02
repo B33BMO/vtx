@@ -54,6 +54,17 @@ pub struct Grid {
     // Scrollback buffer — stores lines that scrolled off the top
     scrollback: VecDeque<Vec<Cell>>,
     pub scrollback_limit: usize,
+
+    // Soft-wrap flags: true when a row's text continues on the next row
+    // because it hit the right margin (not because of a newline). Lets copy
+    // mode join wrapped lines back together. Kept parallel to `cells` rows,
+    // `alt_cells` rows, and `scrollback`.
+    wrapped: Vec<bool>,
+    alt_wrapped: Vec<bool>,
+    scrollback_wrapped: VecDeque<bool>,
+    /// Lines dropped from the front of the scrollback so far, so positions
+    /// can be expressed in a stable, absolute line numbering.
+    scrollback_evicted: u64,
 }
 
 impl Grid {
@@ -92,6 +103,10 @@ impl Grid {
             pending_responses: Vec::new(),
             scrollback: VecDeque::new(),
             scrollback_limit: 100_000,
+            wrapped: vec![false; rows as usize],
+            alt_wrapped: vec![false; rows as usize],
+            scrollback_wrapped: VecDeque::new(),
+            scrollback_evicted: 0,
         }
     }
 
@@ -122,6 +137,8 @@ impl Grid {
                 .clone_from_slice(&self.cells[src_start..src_start + copy_cols]);
         }
 
+        self.wrapped.resize(rows as usize, false);
+        self.alt_wrapped = vec![false; rows as usize];
         self.cols = cols;
         self.rows = rows;
         self.cells = new_cells;
@@ -132,6 +149,22 @@ impl Grid {
         self.scroll_bottom = rows.saturating_sub(1);
         self.tab_stops = Self::default_tab_stops(cols);
         self.dirty = true;
+    }
+
+    /// Move wrap flags of rows `top..=bottom` up (or down) by one, matching
+    /// a scroll of those rows; the row scrolled in starts unwrapped.
+    fn shift_wrapped(&mut self, top: usize, bottom: usize, up: bool) {
+        if top > bottom || bottom >= self.wrapped.len() {
+            return;
+        }
+        let region = &mut self.wrapped[top..=bottom];
+        if up {
+            region.rotate_left(1);
+            region[region.len() - 1] = false;
+        } else {
+            region.rotate_right(1);
+            region[0] = false;
+        }
     }
 
     #[inline]
@@ -167,6 +200,9 @@ impl Grid {
         // Deferred wrap: a previous char filled the last column.
         if self.cursor_x >= self.cols {
             if self.auto_wrap {
+                if let Some(w) = self.wrapped.get_mut(self.cursor_y as usize) {
+                    *w = true;
+                }
                 self.cursor_x = 0;
                 self.newline();
             } else {
@@ -176,6 +212,9 @@ impl Grid {
 
         // A double-width char that can't fit in the final column wraps first.
         if w == 2 && self.cursor_x + 1 >= self.cols && self.auto_wrap {
+            if let Some(w) = self.wrapped.get_mut(self.cursor_y as usize) {
+                *w = true;
+            }
             self.cursor_x = 0;
             self.newline();
         }
@@ -235,10 +274,14 @@ impl Grid {
                 .map(|x| self.cells[x].clone())
                 .collect();
             self.scrollback.push_back(top_row);
+            self.scrollback_wrapped.push_back(self.wrapped.first().copied().unwrap_or(false));
             if self.scrollback.len() > self.scrollback_limit {
                 self.scrollback.pop_front(); // O(1) eviction (was O(n) Vec::remove(0))
+                self.scrollback_wrapped.pop_front();
+                self.scrollback_evicted += 1;
             }
         }
+        self.shift_wrapped(top, bottom, true);
 
         // Shift rows up within the region
         for y in top..bottom {
@@ -262,6 +305,7 @@ impl Grid {
         let top = self.scroll_top as usize;
         let bottom = self.scroll_bottom as usize;
 
+        self.shift_wrapped(top, bottom, false);
         // Shift rows down within the region
         for y in (top + 1..=bottom).rev() {
             let src_start = (y - 1) * cols;
@@ -288,6 +332,7 @@ impl Grid {
             if y > bottom {
                 break;
             }
+            self.shift_wrapped(y, bottom, false);
             // Shift rows down
             for row in (y + 1..=bottom).rev() {
                 let src = (row - 1) * cols;
@@ -315,6 +360,7 @@ impl Grid {
             if y > bottom {
                 break;
             }
+            self.shift_wrapped(y, bottom, true);
             // Shift rows up
             for row in y..bottom {
                 let src = (row + 1) * cols;
@@ -384,6 +430,10 @@ impl Grid {
 
     /// Clear from cursor to end of line.
     pub fn clear_to_eol(&mut self) {
+        // The row no longer runs on into the next one.
+        if let Some(w) = self.wrapped.get_mut(self.cursor_y as usize) {
+            *w = false;
+        }
         for x in self.cursor_x..self.cols {
             *self.cell_mut(x, self.cursor_y) = Cell::default();
         }
@@ -398,6 +448,9 @@ impl Grid {
 
     /// Clear entire line.
     pub fn clear_line(&mut self) {
+        if let Some(w) = self.wrapped.get_mut(self.cursor_y as usize) {
+            *w = false;
+        }
         for x in 0..self.cols {
             *self.cell_mut(x, self.cursor_y) = Cell::default();
         }
@@ -406,6 +459,7 @@ impl Grid {
     /// Clear the entire screen.
     pub fn clear(&mut self) {
         self.cells.fill(Cell::default());
+        self.wrapped.fill(false);
         self.cursor_x = 0;
         self.cursor_y = 0;
         self.dirty = true;
@@ -414,6 +468,9 @@ impl Grid {
     /// Erase from cursor to end of display.
     pub fn clear_to_end(&mut self) {
         self.clear_to_eol();
+        for w in self.wrapped.iter_mut().skip(self.cursor_y as usize + 1) {
+            *w = false;
+        }
         for y in (self.cursor_y + 1)..self.rows {
             for x in 0..self.cols {
                 *self.cell_mut(x, y) = Cell::default();
@@ -423,6 +480,9 @@ impl Grid {
 
     /// Erase from start of display to cursor (inclusive).
     pub fn clear_to_start(&mut self) {
+        for w in self.wrapped.iter_mut().take(self.cursor_y as usize) {
+            *w = false;
+        }
         for y in 0..self.cursor_y {
             for x in 0..self.cols {
                 *self.cell_mut(x, y) = Cell::default();
@@ -469,6 +529,8 @@ impl Grid {
         self.save_cursor();
         // Swap to alt buffer
         std::mem::swap(&mut self.cells, &mut self.alt_cells);
+        std::mem::swap(&mut self.wrapped, &mut self.alt_wrapped);
+        self.wrapped.fill(false);
         self.alt_cursor_x = self.cursor_x;
         self.alt_cursor_y = self.cursor_y;
         // Clear the alt screen
@@ -485,6 +547,7 @@ impl Grid {
         }
         // Swap back to primary buffer
         std::mem::swap(&mut self.cells, &mut self.alt_cells);
+        std::mem::swap(&mut self.wrapped, &mut self.alt_wrapped);
         self.cursor_x = self.alt_cursor_x;
         self.cursor_y = self.alt_cursor_y;
         self.restore_cursor();
@@ -616,6 +679,50 @@ impl Grid {
         self.scrollback.len()
     }
 
+    // --- History: scrollback followed by the screen, as one list of lines ---
+    //
+    // On the alternate screen there's no scrollback (full-screen programs
+    // own the screen), so history is just the screen, as in tmux.
+
+    /// Number of history lines (scrollback + screen rows).
+    pub fn history_len(&self) -> usize {
+        self.history_scrollback() + self.rows as usize
+    }
+
+    fn history_scrollback(&self) -> usize {
+        if self.using_alt_screen { 0 } else { self.scrollback.len() }
+    }
+
+    /// Absolute number of history line 0: how many lines have been dropped
+    /// from the front of the scrollback. `history_base() + i` names a line
+    /// stably even as new output pushes old lines out.
+    pub fn history_base(&self) -> u64 {
+        self.scrollback_evicted
+    }
+
+    /// History line `i` (0 = oldest). Scrollback lines keep the width they
+    /// had when they scrolled off.
+    pub fn history_line(&self, i: usize) -> &[Cell] {
+        let sb = self.history_scrollback();
+        if i < sb {
+            &self.scrollback[i]
+        } else {
+            let y = (i - sb).min(self.rows as usize - 1);
+            let cols = self.cols as usize;
+            &self.cells[y * cols..(y + 1) * cols]
+        }
+    }
+
+    /// Whether history line `i` soft-wraps into the next.
+    pub fn history_wrapped(&self, i: usize) -> bool {
+        let sb = self.history_scrollback();
+        if i < sb {
+            self.scrollback_wrapped[i]
+        } else {
+            self.wrapped.get(i - sb).copied().unwrap_or(false)
+        }
+    }
+
     /// Search the scrollback + screen buffer for `query`, returning line indices
     /// (in the virtual buffer coordinate space) where matches occur.
     /// Results are ordered from bottom (most recent) to top (oldest).
@@ -670,6 +777,41 @@ mod tests {
     /// H4: a double-width char (CJK/emoji) must advance the cursor by 2 and
     /// leave a blank spacer in the second cell, so following cells aren't
     /// shifted left.
+    #[test]
+    fn soft_wraps_are_tracked_into_scrollback() {
+        let mut g = Grid::new(4, 2);
+        for c in "abcdefg".chars() {
+            g.put_char(c);
+        }
+        // "abcd" wrapped into "efg".
+        assert!(g.history_wrapped(0));
+        assert!(!g.history_wrapped(1));
+        g.cursor_x = 0;
+        g.newline(); // scroll: "abcd" goes to scrollback with its flag
+        assert_eq!(g.history_len(), 3);
+        assert!(g.history_wrapped(0));
+        assert_eq!(g.history_line(0).iter().map(|c| c.c).collect::<String>(), "abcd");
+        assert!(!g.history_wrapped(1));
+        // Clearing a row drops its wrap flag.
+        g.cursor_y = 0;
+        g.clear_line();
+        assert!(!g.history_wrapped(1));
+    }
+
+    #[test]
+    fn eviction_advances_history_base() {
+        let mut g = Grid::new(2, 1);
+        g.scrollback_limit = 2;
+        for _ in 0..5 {
+            g.newline();
+        }
+        assert_eq!(g.scrollback_len(), 2);
+        assert_eq!(g.history_base(), 3);
+        // The alternate screen has no history beyond itself.
+        g.enter_alt_screen();
+        assert_eq!(g.history_len(), 1);
+    }
+
     #[test]
     fn put_wide_char_advances_two_columns() {
         let mut grid = Grid::new(6, 1);

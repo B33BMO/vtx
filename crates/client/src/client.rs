@@ -69,7 +69,6 @@ fn command_action(line: &str) -> InputAction {
     match vtx_core::command::parse(line) {
         Ok(mut cmds) if cmds.len() == 1 && cmds[0].is_client_side() => match cmds.remove(0) {
             Command::DetachClient => InputAction::Detach,
-            Command::CopyMode => InputAction::EnterCopyMode,
             Command::FindPrompt => InputAction::EnterSearchMode,
             Command::ShowSettings => InputAction::OpenSettings,
             Command::ChooseTree { windows_expanded } => InputAction::ChooseTree { windows_expanded },
@@ -84,6 +83,32 @@ fn command_action(line: &str) -> InputAction {
         // Server-side commands, and parse errors (the server reports those).
         _ => InputAction::Send(ClientMsg::Command { line: line.to_string() }),
     }
+}
+
+/// A key event in tmux key notation (`k`, `C-u`, `M-x`, `Escape`, `PPage`),
+/// for keys sent to server-side copy mode.
+fn tmux_key_name(key: &KeyEvent) -> Option<String> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let base = match key.code {
+        KeyCode::Char(' ') => "Space".to_string(),
+        KeyCode::Char(c) if ctrl => format!("C-{}", c.to_ascii_lowercase()),
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter => "Enter".into(),
+        KeyCode::Esc => "Escape".into(),
+        KeyCode::Up => "Up".into(),
+        KeyCode::Down => "Down".into(),
+        KeyCode::Left => "Left".into(),
+        KeyCode::Right => "Right".into(),
+        KeyCode::Home => "Home".into(),
+        KeyCode::End => "End".into(),
+        KeyCode::PageUp => "PPage".into(),
+        KeyCode::PageDown => "NPage".into(),
+        KeyCode::Backspace => "BSpace".into(),
+        KeyCode::Tab => "Tab".into(),
+        _ => return None,
+    };
+    Some(if alt { format!("M-{base}") } else { base })
 }
 
 /// Draw the paste-buffer picker over the current frame.
@@ -112,10 +137,13 @@ fn copy_to_clipboard(text: &str) {
     let _ = std::io::Write::flush(&mut out);
 }
 
+/// The last frame drawn: panes, focused pane, borders, status, total rows.
+type Frame = (Vec<vtx_core::ipc::PaneRender>, vtx_core::PaneId, Vec<(u16, u16, u16, bool)>, StyledStatus, u16);
+
 /// Redraw the last frame with `status` in place of the status bar.
 fn redraw_status(
     renderer: &mut TtyRenderer,
-    last_frame: &Option<(Vec<vtx_core::ipc::PaneRender>, vtx_core::PaneId, Vec<(u16, u16, u16, bool)>, StyledStatus, u16)>,
+    last_frame: &Option<Frame>,
     status: impl FnOnce(&StyledStatus) -> StyledStatus,
     prefix_active: bool,
     selection: Option<&Selection>,
@@ -205,8 +233,6 @@ impl VtxClient {
         let mut scroll_offset: i32 = 0;
 
         // Search mode state
-        let mut search_mode = false;
-        let mut search_query = String::new();
         let mut prompt: Option<PromptState> = None;
         // Session/window chooser, and whether one is waiting for its tree.
         let mut chooser: Option<crate::chooser::Chooser> = None;
@@ -254,12 +280,8 @@ impl VtxClient {
         ];
 
         // Copy mode state
+        // Whether the server has this client in copy mode (from each Render).
         let mut copy_mode = false;
-        let mut copy_cursor_x: u16 = 0;
-        let mut copy_cursor_y: u16 = 0;
-        let mut copy_selecting = false;
-        let mut copy_sel_start_x: u16 = 0;
-        let mut copy_sel_start_y: u16 = 0;
 
         // Settings menu state
         let mut settings_menu_open = false;
@@ -268,7 +290,7 @@ impl VtxClient {
         let mut settings_active_theme: String = "Tokyo Night".to_string();
 
         // Store last render frame for re-rendering with selection
-        let mut last_frame: Option<(Vec<vtx_core::ipc::PaneRender>, vtx_core::PaneId, Vec<(u16, u16, u16, bool)>, StyledStatus, u16)> = None;
+        let mut last_frame: Option<Frame> = None;
 
         // Channel for all terminal events
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TermEvent>(256);
@@ -374,29 +396,18 @@ impl VtxClient {
                 // Server messages (from dedicated reader task)
                 result = server_msg_rx.recv() => {
                     match result {
-                        Some(ServerMsg::Render { panes, focused, borders, status, total_rows }) => {
+                        Some(ServerMsg::Render { panes, focused, borders, status, total_rows, copy_mode: in_copy, clipboard }) => {
+                            copy_mode = in_copy;
+                            if let Some(text) = clipboard {
+                                copy_to_clipboard(&text);
+                            }
                             let status_display = if let Some(p) = &prompt {
                                 p.status(&status)
                             } else if let Some((text, is_error, _)) = &status_message {
                                 let bg = if *is_error { (0xf7, 0x76, 0x8e) } else { (0xe0, 0xaf, 0x68) };
                                 StyledStatus::simple(&format!(" {text}"), (0x1a, 0x1b, 0x26), bg)
-                            } else if search_mode {
-                                StyledStatus::simple(
-                                    &format!("search: {}_", search_query),
-                                    status.left.first().map(|s| s.fg).unwrap_or(status.bg),
-                                    status.bg,
-                                )
                             } else {
                                 let mut s = status;
-                                if copy_mode {
-                                    s.left.push(vtx_core::ipc::StatusSegment {
-                                        text: " [COPY] ".to_string(),
-                                        fg: (0x1a, 0x1b, 0x26),
-                                        bg: (0xbb, 0x9a, 0xf7),
-                                        bold: true,
-                                        click: None,
-                                    });
-                                }
                                 if scroll_offset > 0 {
                                     s.left.push(vtx_core::ipc::StatusSegment {
                                         text: format!(" [SCROLL: +{}] ", scroll_offset),
@@ -434,26 +445,6 @@ impl VtxClient {
                                 let _ = renderer.render_settings_menu(
                                     &settings_themes, settings_menu_selected, &settings_active_theme,
                                 );
-                            }
-                        }
-                        Some(ServerMsg::SearchResult { offset, matches }) => {
-                            scroll_offset = offset;
-                            // Request a render at the new scroll position
-                            send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                            // Update status bar with match info on next render
-                            if matches == 0 {
-                                // Re-render status bar with "no matches" info
-                                if let Some((ref panes, focused, ref borders, ref _status, total_rows)) = last_frame {
-                                    let search_status = StyledStatus::simple(
-                                        &format!("search: {} (no matches)", search_query),
-                                        _status.left.first().map(|s| s.fg).unwrap_or(_status.bg),
-                                        _status.bg,
-                                    );
-                                    let _ = renderer.render_frame(
-                                        panes, focused, borders, &search_status, total_rows, prefix_active,
-                                        selection.as_ref(),
-                                    );
-                                }
                             }
                         }
                         Some(ServerMsg::ThemeList { themes, active }) => {
@@ -740,7 +731,7 @@ impl VtxClient {
                             if let Some(p) = prompt.as_mut() {
                                 p.text.push_str(&text.replace(['\r', '\n'], " "));
                                 redraw_status(&mut renderer, &last_frame, |s| p.status(s), prefix_active, selection.as_ref());
-                            } else if chooser.is_none() && buffer_picker.is_none() && !search_mode {
+                            } else if chooser.is_none() && buffer_picker.is_none() {
                                 if scroll_offset > 0 {
                                     scroll_offset = 0;
                                     send_msg(&mut writer, &ClientMsg::ScrollBack { offset: 0 }).await?;
@@ -769,16 +760,13 @@ impl VtxClient {
                         TermEvent::Mouse(me) => {
                             // In copy mode, only handle scroll events from mouse
                             if copy_mode {
-                                match me.kind {
-                                    MouseEventKind::ScrollUp => {
-                                        scroll_offset += 3;
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                                    }
-                                    MouseEventKind::ScrollDown => {
-                                        scroll_offset = (scroll_offset - 3).max(0);
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                                    }
-                                    _ => {}
+                                let key = match me.kind {
+                                    MouseEventKind::ScrollUp => Some("WheelUpPane"),
+                                    MouseEventKind::ScrollDown => Some("WheelDownPane"),
+                                    _ => None,
+                                };
+                                if let Some(key) = key {
+                                    send_msg(&mut writer, &ClientMsg::CopyKey { key: key.into() }).await?;
                                 }
                             } else {
                                 // Mouse passthrough: if the program in the pane
@@ -1225,268 +1213,30 @@ impl VtxClient {
                                 }
                             }
 
-                            // === Search mode: intercept all keys ===
-                            if search_mode {
-                                match key_event.code {
-                                    KeyCode::Esc => {
-                                        // Cancel search, exit search mode
-                                        search_mode = false;
-                                        search_query.clear();
-                                        // Re-render status bar without search prompt
-                                        if let Some((ref panes, focused, ref borders, ref _status, total_rows)) = last_frame {
-                                            let normal_text = if scroll_offset > 0 {
-                                                format!("vtx [SCROLL: +{}]", scroll_offset)
-                                            } else {
-                                                "vtx".to_string()
-                                            };
-                                            let normal_status = StyledStatus::simple(
-                                                &normal_text,
-                                                _status.left.first().map(|s| s.fg).unwrap_or(_status.bg),
-                                                _status.bg,
-                                            );
-                                            let _ = renderer.render_frame(
-                                                panes, focused, borders, &normal_status, total_rows, prefix_active,
-                                                selection.as_ref(),
-                                            );
-                                        }
-                                        // Request a fresh render from server to restore normal status
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                                    }
-                                    KeyCode::Enter => {
-                                        // Submit search query
-                                        if !search_query.is_empty() {
-                                            send_msg(&mut writer, &ClientMsg::SearchScrollback { query: search_query.clone() }).await?;
-                                        }
-                                        search_mode = false;
-                                    }
-                                    KeyCode::Backspace => {
-                                        search_query.pop();
-                                        // Update status bar with current query
-                                        if let Some((ref panes, focused, ref borders, ref _status, total_rows)) = last_frame {
-                                            let search_status = StyledStatus::simple(
-                                                &format!("search: {}_", search_query),
-                                                _status.left.first().map(|s| s.fg).unwrap_or(_status.bg),
-                                                _status.bg,
-                                            );
-                                            let _ = renderer.render_frame(
-                                                panes, focused, borders, &search_status, total_rows, prefix_active,
-                                                selection.as_ref(),
-                                            );
-                                        }
-                                    }
-                                    KeyCode::Char(c) => {
-                                        if !key_event.modifiers.contains(KeyModifiers::CONTROL)
-                                            && !key_event.modifiers.contains(KeyModifiers::ALT)
-                                        {
-                                            search_query.push(c);
-                                            // Update status bar with current query
-                                            if let Some((ref panes, focused, ref borders, ref _status, total_rows)) = last_frame {
-                                                let search_status = StyledStatus::simple(
-                                                    &format!("search: {}_", search_query),
-                                                    _status.left.first().map(|s| s.fg).unwrap_or(_status.bg),
-                                                    _status.bg,
-                                                );
-                                                let _ = renderer.render_frame(
-                                                    panes, focused, borders, &search_status, total_rows, prefix_active,
-                                                    selection.as_ref(),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                continue;
-                            }
 
-                            // === Copy mode: intercept all keys ===
-                            if copy_mode {
-                                // Get pane bounds for clamping cursor
-                                let (pane_x, pane_y, pane_cols, pane_rows) = if let Some((ref panes, focused, _, _, _)) = last_frame {
-                                    if let Some(p) = panes.iter().find(|p| p.id == focused) {
-                                        (p.x, p.y, p.cols, p.rows)
-                                    } else {
-                                        (0, 0, 80, 24)
-                                    }
-                                } else {
-                                    (0, 0, 80, 24)
+                            // === Copy mode runs on the server: send it the keys ===
+                            // (The prefix still works, so `prefix d` etc. do too.)
+                            let is_prefix = key_event.code == KeyCode::Char(key_config.prefix_key)
+                                && key_event.modifiers.contains(KeyModifiers::CONTROL);
+                            if copy_mode && !prefix_active && !is_prefix && prompt_action.is_none() {
+                                let search = |label: &str, cmd: &str| PromptState {
+                                    label: label.into(),
+                                    text: String::new(),
+                                    template: Some(format!("send-keys -X {cmd} %%")),
+                                    history_pos: None,
                                 };
-                                let min_x = pane_x;
-                                let max_x = pane_x + pane_cols.saturating_sub(1);
-                                let min_y = pane_y;
-                                let max_y = pane_y + pane_rows.saturating_sub(1);
-
-                                let mut copy_handled = true;
-                                match (key_event.code, key_event.modifiers) {
-                                    // Movement: h/Left
-                                    (KeyCode::Char('h'), m) | (KeyCode::Left, m) if !m.contains(KeyModifiers::CONTROL) => {
-                                        copy_cursor_x = copy_cursor_x.saturating_sub(1).max(min_x);
-                                    }
-                                    // Movement: l/Right
-                                    (KeyCode::Char('l'), m) | (KeyCode::Right, m) if !m.contains(KeyModifiers::CONTROL) => {
-                                        copy_cursor_x = (copy_cursor_x + 1).min(max_x);
-                                    }
-                                    // Movement: k/Up
-                                    (KeyCode::Char('k'), m) | (KeyCode::Up, m) if !m.contains(KeyModifiers::CONTROL) => {
-                                        if copy_cursor_y > min_y {
-                                            copy_cursor_y -= 1;
-                                        } else {
-                                            // Scroll up if at top of visible area
-                                            scroll_offset += 1;
-                                            send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                                        }
-                                    }
-                                    // Movement: j/Down
-                                    (KeyCode::Char('j'), m) | (KeyCode::Down, m) if !m.contains(KeyModifiers::CONTROL) => {
-                                        if copy_cursor_y < max_y {
-                                            copy_cursor_y += 1;
-                                        } else if scroll_offset > 0 {
-                                            scroll_offset = (scroll_offset - 1).max(0);
-                                            send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                                        }
-                                    }
-                                    // Ctrl+U: half page up
-                                    (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
-                                        let half = pane_rows / 2;
-                                        scroll_offset += half as i32;
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                                    }
-                                    // Ctrl+D: half page down
-                                    (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) => {
-                                        let half = pane_rows / 2;
-                                        scroll_offset = (scroll_offset - half as i32).max(0);
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                                    }
-                                    // 0: beginning of line
-                                    (KeyCode::Char('0'), _) => {
-                                        copy_cursor_x = min_x;
-                                    }
-                                    // $: end of line
-                                    (KeyCode::Char('$'), _) => {
-                                        copy_cursor_x = max_x;
-                                    }
-                                    // w: forward word (simplified: +5 cols)
-                                    (KeyCode::Char('w'), _) => {
-                                        copy_cursor_x = (copy_cursor_x + 5).min(max_x);
-                                    }
-                                    // b: backward word (simplified: -5 cols)
-                                    (KeyCode::Char('b'), _) => {
-                                        copy_cursor_x = copy_cursor_x.saturating_sub(5).max(min_x);
-                                    }
-                                    // g: jump to top of scrollback
-                                    (KeyCode::Char('g'), _) => {
-                                        scroll_offset = 100_000;
-                                        copy_cursor_x = min_x;
-                                        copy_cursor_y = min_y;
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                                    }
-                                    // G: jump to bottom
-                                    (KeyCode::Char('G'), _) => {
-                                        scroll_offset = 0;
-                                        copy_cursor_x = min_x;
-                                        copy_cursor_y = max_y;
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
-                                    }
-                                    // v: toggle visual selection
-                                    (KeyCode::Char('v'), _) => {
-                                        if copy_selecting {
-                                            copy_selecting = false;
-                                        } else {
-                                            copy_selecting = true;
-                                            copy_sel_start_x = copy_cursor_x;
-                                            copy_sel_start_y = copy_cursor_y;
-                                        }
-                                    }
-                                    // y: yank selected text and exit copy mode
-                                    (KeyCode::Char('y'), _) => {
-                                        if copy_selecting {
-                                            let yank_sel = Selection {
-                                                start_x: copy_sel_start_x,
-                                                start_y: copy_sel_start_y,
-                                                end_x: copy_cursor_x,
-                                                end_y: copy_cursor_y,
-                                                pane_x, pane_y, pane_cols, pane_rows,
-                                            };
-                                            let text = renderer.extract_selection_text(&yank_sel);
-                                            if !text.is_empty() {
-                                                copy_to_clipboard(&text);
-                                                // Also keep it in a paste buffer (prefix ] pastes it).
-                                                let line = format!("set-buffer -- {}", vtx_core::command::quote(&text));
-                                                send_msg(&mut writer, &ClientMsg::Command { line }).await?;
-                                            }
-                                        }
-                                        // Exit copy mode
-                                        copy_mode = false;
-                                        copy_selecting = false;
-                                        selection = None;
-                                        scroll_offset = 0;
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: 0 }).await?;
-                                    }
-                                    // Enter: copy and exit (like y)
-                                    (KeyCode::Enter, _) => {
-                                        if copy_selecting {
-                                            let yank_sel = Selection {
-                                                start_x: copy_sel_start_x,
-                                                start_y: copy_sel_start_y,
-                                                end_x: copy_cursor_x,
-                                                end_y: copy_cursor_y,
-                                                pane_x, pane_y, pane_cols, pane_rows,
-                                            };
-                                            let text = renderer.extract_selection_text(&yank_sel);
-                                            if !text.is_empty() {
-                                                copy_to_clipboard(&text);
-                                                // Also keep it in a paste buffer (prefix ] pastes it).
-                                                let line = format!("set-buffer -- {}", vtx_core::command::quote(&text));
-                                                send_msg(&mut writer, &ClientMsg::Command { line }).await?;
-                                            }
-                                        }
-                                        copy_mode = false;
-                                        copy_selecting = false;
-                                        selection = None;
-                                        scroll_offset = 0;
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: 0 }).await?;
-                                    }
-                                    // q or Escape: exit copy mode
-                                    (KeyCode::Char('q'), _) | (KeyCode::Esc, _) => {
-                                        copy_mode = false;
-                                        copy_selecting = false;
-                                        selection = None;
-                                        scroll_offset = 0;
-                                        send_msg(&mut writer, &ClientMsg::ScrollBack { offset: 0 }).await?;
-                                    }
-                                    _ => {
-                                        copy_handled = false;
-                                    }
+                                let new_prompt = match key_event.code {
+                                    KeyCode::Char('/') => Some(search("(search down) ", "search-forward")),
+                                    KeyCode::Char('?') => Some(search("(search up) ", "search-backward")),
+                                    KeyCode::Char(':') => Some(PromptState { label: ":".into(), text: String::new(), template: None, history_pos: None }),
+                                    _ => None,
+                                };
+                                if let Some(p) = new_prompt {
+                                    redraw_status(&mut renderer, &last_frame, |s| p.status(s), prefix_active, selection.as_ref());
+                                    prompt = Some(p);
+                                } else if let Some(key) = tmux_key_name(&key_event) {
+                                    send_msg(&mut writer, &ClientMsg::CopyKey { key }).await?;
                                 }
-
-                                if copy_handled {
-                                    // Update the visible selection/cursor highlight
-                                    if copy_selecting {
-                                        selection = Some(Selection {
-                                            start_x: copy_sel_start_x,
-                                            start_y: copy_sel_start_y,
-                                            end_x: copy_cursor_x,
-                                            end_y: copy_cursor_y,
-                                            pane_x, pane_y, pane_cols, pane_rows,
-                                        });
-                                    } else {
-                                        // Single-cell cursor highlight
-                                        selection = Some(Selection {
-                                            start_x: copy_cursor_x,
-                                            start_y: copy_cursor_y,
-                                            end_x: copy_cursor_x,
-                                            end_y: copy_cursor_y,
-                                            pane_x, pane_y, pane_cols, pane_rows,
-                                        });
-                                    }
-                                    // Re-render with updated selection
-                                    if let Some((ref panes, focused, ref borders, ref status, total_rows)) = last_frame {
-                                        let _ = renderer.render_frame(
-                                            panes, focused, borders, status, total_rows, prefix_active,
-                                            selection.as_ref(),
-                                        );
-                                    }
-                                }
-                                // In copy mode, never pass keys to the shell
                                 continue;
                             }
 
@@ -1532,56 +1282,24 @@ impl VtxClient {
                                     send_msg(&mut writer, &ClientMsg::SourceConfig { path: None }).await?;
                                 }
                                 InputAction::EnterCopyMode => {
-                                    copy_mode = true;
-                                    copy_selecting = false;
-                                    // Position cursor at bottom-right of focused pane
-                                    if let Some((ref panes, focused, _, _, _)) = last_frame {
-                                        if let Some(p) = panes.iter().find(|p| p.id == focused) {
-                                            copy_cursor_x = p.x + p.cols.saturating_sub(1);
-                                            copy_cursor_y = p.y + p.rows.saturating_sub(1);
-                                            sel_pane_x = p.x;
-                                            sel_pane_y = p.y;
-                                            sel_pane_cols = p.cols;
-                                            sel_pane_rows = p.rows;
-                                        }
-                                    }
-                                    // Show cursor highlight
-                                    selection = Some(Selection {
-                                        start_x: copy_cursor_x,
-                                        start_y: copy_cursor_y,
-                                        end_x: copy_cursor_x,
-                                        end_y: copy_cursor_y,
-                                        pane_x: sel_pane_x,
-                                        pane_y: sel_pane_y,
-                                        pane_cols: sel_pane_cols,
-                                        pane_rows: sel_pane_rows,
-                                    });
-                                    if let Some((ref panes, focused, ref borders, ref status, total_rows)) = last_frame {
-                                        let _ = renderer.render_frame(
-                                            panes, focused, borders, status, total_rows, prefix_active,
-                                            selection.as_ref(),
-                                        );
-                                    }
+                                    send_msg(&mut writer, &ClientMsg::Command { line: "copy-mode".into() }).await?;
                                 }
                                 InputAction::OpenSettings => {
                                     // Request theme list from server, which will open the menu
                                     send_msg(&mut writer, &ClientMsg::ListThemes).await?;
                                 }
                                 InputAction::EnterSearchMode => {
-                                    search_mode = true;
-                                    search_query.clear();
-                                    // Show search prompt on status bar
-                                    if let Some((ref panes, focused, ref borders, ref _status, total_rows)) = last_frame {
-                                        let search_status = StyledStatus::simple(
-                                            "search: _",
-                                            _status.left.first().map(|s| s.fg).unwrap_or(_status.bg),
-                                            _status.bg,
-                                        );
-                                        let _ = renderer.render_frame(
-                                            panes, focused, borders, &search_status, total_rows, prefix_active,
-                                            selection.as_ref(),
-                                        );
-                                    }
+                                    // Search is a copy-mode search, as in tmux: enter
+                                    // copy mode and ask for the text (n/N repeat).
+                                    send_msg(&mut writer, &ClientMsg::Command { line: "copy-mode".into() }).await?;
+                                    let p = PromptState {
+                                        label: "(search up) ".into(),
+                                        text: String::new(),
+                                        template: Some("send-keys -X search-backward %%".into()),
+                                        history_pos: None,
+                                    };
+                                    redraw_status(&mut renderer, &last_frame, |s| p.status(s), prefix_active, selection.as_ref());
+                                    prompt = Some(p);
                                 }
                                 InputAction::ChooseBuffer => {
                                     buffer_picker_pending = true;
@@ -1602,12 +1320,6 @@ impl VtxClient {
 
                         TermEvent::Resize(cols, rows) => {
                             selection = None;
-                            if copy_mode {
-                                copy_mode = false;
-                                copy_selecting = false;
-                                scroll_offset = 0;
-                                send_msg(&mut writer, &ClientMsg::ScrollBack { offset: 0 }).await?;
-                            }
                             // Update the renderer's geometry so the diff buffers and
                             // mouse hit-testing track the new size; the server will
                             // follow with a Render laid out for these dimensions.

@@ -129,6 +129,9 @@ pub enum ClientMsg {
     GetTree,
     /// Ask for the paste buffers (for the buffer chooser).
     GetBuffers,
+    /// A key pressed while in copy mode, in tmux key notation (`k`, `C-u`,
+    /// `Escape`, `WheelUpPane`).
+    CopyKey { key: String },
 }
 
 /// Preset layout arrangements that can be cycled through.
@@ -168,6 +171,12 @@ pub enum ServerMsg {
         borders: Vec<(u16, u16, u16, bool)>,
         status: StyledStatus,
         total_rows: u16,
+        /// This client is in copy mode (keys should go to `CopyKey`).
+        #[serde(default)]
+        copy_mode: bool,
+        /// Text just copied, for the client to put on the system clipboard.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard: Option<String>,
     },
     Sessions { list: Vec<SessionInfo> },
     /// Result of a scrollback search.

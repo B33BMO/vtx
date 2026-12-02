@@ -211,7 +211,11 @@ pub enum Command {
     ResizePane { target: Option<String>, dir: Option<Direction>, amount: u16, zoom: bool },
     SwapPane { dir: Direction },
     SelectLayout { preset: Option<LayoutPreset>, next: bool },
-    SendKeys { target: Option<String>, literal: bool, keys: Vec<String> },
+    /// With `copy_command` (`-X`), `keys` is a copy-mode command and its
+    /// argument (`send-keys -X search-forward foo`).
+    SendKeys { target: Option<String>, literal: bool, copy_command: bool, keys: Vec<String> },
+    /// Enter copy mode; `-u` scrolls up a page, `-e` exits at the bottom.
+    CopyMode { page_up: bool, exit_at_bottom: bool },
     SendPrefix { target: Option<String> },
     DisplayMessage { target: Option<String>, print: bool, message: String },
     RunShell { command: String, background: bool },
@@ -240,7 +244,6 @@ pub enum Command {
     SetTheme { name: String },
     // Client-side: handled by the attached client, not the server.
     DetachClient,
-    CopyMode,
     CommandPrompt { prompt: Option<String>, initial: Option<String>, template: Option<String> },
     /// Interactive session/window tree. `windows_expanded` (`-w`) starts with
     /// every session's windows shown; `-s` starts collapsed.
@@ -258,7 +261,6 @@ impl Command {
         matches!(
             self,
             Command::DetachClient
-                | Command::CopyMode
                 | Command::CommandPrompt { .. }
                 | Command::ChooseTree { .. }
                 | Command::ChooseBuffer
@@ -275,7 +277,7 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("choose-buffer", &[], ""),
     ("choose-tree", &[], "[-s|-w]"),
     ("command-prompt", &[], "[-p prompt] [-I initial] [template]"),
-    ("copy-mode", &[], ""),
+    ("copy-mode", &[], "[-eu]"),
     ("delete-buffer", &["deleteb"], "[-b buffer-name]"),
     ("detach-client", &["detach"], ""),
     ("display-message", &["display"], "[-p] [-t target-pane] message"),
@@ -309,7 +311,7 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("select-layout", &["selectl"], "[-n] [layout-name]"),
     ("select-pane", &["selectp"], "[-LRUDl] [-t target-pane]"),
     ("select-window", &["selectw"], "[-lnp] [-t target-window]"),
-    ("send-keys", &["send"], "[-l] [-t target-pane] key ..."),
+    ("send-keys", &["send"], "[-lX] [-t target-pane] key ..."),
     ("send-prefix", &[], "[-t target-pane]"),
     ("set-buffer", &["setb"], "[-a] [-b buffer-name] [-n new-name] data"),
     ("set-theme", &[], "name"),
@@ -411,7 +413,7 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
         "next-layout" => Command::SelectLayout { preset: None, next: true },
         "send-keys" => {
             let a = p("lRMHX", "tN")?;
-            Command::SendKeys { target: a.value('t'), literal: a.has('l'), keys: a.positional }
+            Command::SendKeys { target: a.value('t'), literal: a.has('l'), copy_command: a.has('X'), keys: a.positional }
         }
         "send-prefix" => Command::SendPrefix { target: p("2", "t")?.value('t') },
         "display-message" => {
@@ -492,7 +494,10 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
         "widget" => Command::Widget { kind: need(&p("", "")?, "widget kind")? },
         "set-theme" => Command::SetTheme { name: need(&p("", "")?, "theme name")? },
         "detach-client" => Command::DetachClient,
-        "copy-mode" => Command::CopyMode,
+        "copy-mode" => {
+            let a = p("deHMqSu", "st")?;
+            Command::CopyMode { page_up: a.has('u'), exit_at_bottom: a.has('e') }
+        }
         "command-prompt" => {
             let a = p("1ikNTW", "Ipt")?;
             Command::CommandPrompt { prompt: a.value('p'), initial: a.value('I'), template: a.rest() }
