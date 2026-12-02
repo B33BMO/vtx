@@ -1490,40 +1490,129 @@ fn action_from_name(name: &str) -> InputAction {
     }
 }
 
-/// Check if any user-defined binding matches the current key event.
-fn check_user_binding(key: &KeyEvent, prefix_active: bool, cfg: &KeyConfig) -> Option<InputAction> {
-    let key_char = match key.code {
-        KeyCode::Char(c) => Some(c.to_string()),
-        KeyCode::Up => Some("up".into()),
-        KeyCode::Down => Some("down".into()),
-        KeyCode::Left => Some("left".into()),
-        KeyCode::Right => Some("right".into()),
-        KeyCode::PageUp => Some("pageup".into()),
-        KeyCode::PageDown => Some("pagedown".into()),
-        _ => None,
-    }?;
+/// Modifiers a binding requires or a key event carries.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Mods {
+    prefix: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+}
 
-    let modifier = if prefix_active {
-        "prefix"
-    } else if key.modifiers.contains(KeyModifiers::ALT) && key.modifiers.contains(KeyModifiers::SHIFT) {
-        "alt-shift"
-    } else if key.modifiers.contains(KeyModifiers::ALT) {
-        "alt"
-    } else if key.modifiers.contains(KeyModifiers::CONTROL) {
-        "ctrl"
-    } else if key.modifiers.contains(KeyModifiers::SHIFT) {
-        "shift"
-    } else {
-        "none"
-    };
+/// Canonical (lowercase) name for a non-character key, accepting tmux names.
+fn canonical_key_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "ppage" | "pgup" => "pageup".into(),
+        "npage" | "pgdn" => "pagedown".into(),
+        "bspace" => "backspace".into(),
+        "escape" => "esc".into(),
+        "ic" => "insert".into(),
+        "dc" => "delete".into(),
+        "btab" => "backtab".into(),
+        _ => lower,
+    }
+}
 
-    for binding in &cfg.bindings {
-        if binding.modifier == modifier && binding.key.eq_ignore_ascii_case(&key_char) {
-            return Some(action_from_name(&binding.action));
+/// Split a binding into required modifiers and key. Modifiers can be in the
+/// modifier string (`"prefix"`, `"alt-shift"`, `"none"`) or prefixed onto the
+/// key, vtx- or tmux-style (`"ctrl-c"`, `"C-c"`, `"M-h"`, `"S-Left"`).
+fn parse_binding(modifier: &str, key: &str) -> (Mods, String) {
+    let mut m = Mods::default();
+    for part in modifier.split('-') {
+        match part {
+            "prefix" => m.prefix = true,
+            "ctrl" => m.ctrl = true,
+            "alt" | "meta" => m.alt = true,
+            "shift" => m.shift = true,
+            _ => {}
         }
     }
+    let mut k = key;
+    loop {
+        let strip = |p: &str| k.strip_prefix(p).filter(|r| !r.is_empty());
+        if let Some(r) = strip("ctrl-").or_else(|| strip("C-")) {
+            m.ctrl = true;
+            k = r;
+        } else if let Some(r) = strip("alt-").or_else(|| strip("M-")) {
+            m.alt = true;
+            k = r;
+        } else if let Some(r) = strip("shift-").or_else(|| strip("S-")) {
+            m.shift = true;
+            k = r;
+        } else {
+            break;
+        }
+    }
+    let k = match k {
+        "Space" | "space" => " ".to_string(),
+        k if k.chars().count() == 1 => k.to_string(),
+        k => canonical_key_name(k),
+    };
+    (m, k)
+}
 
-    None
+/// Does `binding` match this key event? Follows tmux: letter case matters
+/// (`R` is not `r`), Shift on a character key is expressed by its case (so
+/// `alt-shift` + `h`, `alt` + `H`, and `M-H` all mean Alt+Shift+h), while
+/// Shift on a named key (`S-Left`) must match.
+fn binding_matches(binding: &KeyBinding, key: &KeyEvent, prefix_active: bool) -> bool {
+    let ev = Mods {
+        prefix: prefix_active,
+        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+        alt: key.modifiers.contains(KeyModifiers::ALT),
+        shift: key.modifiers.contains(KeyModifiers::SHIFT),
+    };
+    let (want, bkey) = parse_binding(&binding.modifier, &binding.key);
+    if want.prefix != ev.prefix || want.ctrl != ev.ctrl || want.alt != ev.alt {
+        return false;
+    }
+    match key.code {
+        KeyCode::Char(c) => {
+            let mut bchars = bkey.chars();
+            let (Some(b), None) = (bchars.next(), bchars.next()) else { return false };
+            if ev.ctrl {
+                // Terminals can't distinguish C-a from C-A.
+                b.eq_ignore_ascii_case(&c)
+            } else if want.shift {
+                b.to_uppercase().eq(c.to_uppercase())
+            } else {
+                b == c
+            }
+        }
+        _ => {
+            let name = match key.code {
+                KeyCode::Up => "up".to_string(),
+                KeyCode::Down => "down".into(),
+                KeyCode::Left => "left".into(),
+                KeyCode::Right => "right".into(),
+                KeyCode::PageUp => "pageup".into(),
+                KeyCode::PageDown => "pagedown".into(),
+                KeyCode::Home => "home".into(),
+                KeyCode::End => "end".into(),
+                KeyCode::Enter => "enter".into(),
+                KeyCode::Tab => "tab".into(),
+                KeyCode::BackTab => "backtab".into(),
+                KeyCode::Backspace => "backspace".into(),
+                KeyCode::Delete => "delete".into(),
+                KeyCode::Insert => "insert".into(),
+                KeyCode::Esc => "esc".into(),
+                KeyCode::F(n) => format!("f{n}"),
+                _ => return false,
+            };
+            want.shift == ev.shift && bkey == name
+        }
+    }
+}
+
+/// Check if any user-defined binding matches the current key event. Later
+/// bindings win, so a config's `vtx.bind` overrides an earlier default.
+fn check_user_binding(key: &KeyEvent, prefix_active: bool, cfg: &KeyConfig) -> Option<InputAction> {
+    cfg.bindings
+        .iter()
+        .rev()
+        .find(|b| binding_matches(b, key, prefix_active))
+        .map(|b| action_from_name(&b.action))
 }
 
 /// Process a key event, handling prefix mode and direct bindings.
@@ -1801,6 +1890,62 @@ fn base64_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kb(modifier: &str, key: &str) -> KeyBinding {
+        KeyBinding { modifier: modifier.into(), key: key.into(), action: String::new() }
+    }
+
+    fn ev(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    #[test]
+    fn bindings_follow_tmux_key_semantics() {
+        let none = KeyModifiers::NONE;
+        let alt = KeyModifiers::ALT;
+        let alt_shift = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        let shift = KeyModifiers::SHIFT;
+        let ctrl = KeyModifiers::CONTROL;
+        let m = |b: &KeyBinding, e: KeyEvent, p: bool| binding_matches(b, &e, p);
+
+        // Case matters after the prefix.
+        assert!(m(&kb("prefix", "R"), ev(KeyCode::Char('R'), shift), true));
+        assert!(!m(&kb("prefix", "R"), ev(KeyCode::Char('r'), none), true));
+        assert!(!m(&kb("prefix", "r"), ev(KeyCode::Char('r'), none), false));
+        // Alt+Shift+h, however it's spelled.
+        let ash = ev(KeyCode::Char('H'), alt_shift);
+        assert!(m(&kb("alt", "H"), ash, false));
+        assert!(m(&kb("alt-shift", "h"), ash, false));
+        assert!(m(&kb("none", "M-H"), ash, false));
+        assert!(!m(&kb("alt", "h"), ash, false));
+        assert!(m(&kb("alt", "h"), ev(KeyCode::Char('h'), alt), false));
+        // Ctrl, embedded either way, and after the prefix.
+        assert!(m(&kb("ctrl", "h"), ev(KeyCode::Char('h'), ctrl), false));
+        assert!(m(&kb("none", "C-h"), ev(KeyCode::Char('h'), ctrl), false));
+        assert!(m(&kb("prefix", "ctrl-c"), ev(KeyCode::Char('c'), ctrl), true));
+        assert!(!m(&kb("prefix", "c"), ev(KeyCode::Char('c'), ctrl), true));
+        // Named keys, tmux spellings, and Shift on named keys.
+        assert!(m(&kb("alt", "Left"), ev(KeyCode::Left, alt), false));
+        assert!(m(&kb("none", "M-Left"), ev(KeyCode::Left, alt), false));
+        assert!(m(&kb("prefix", "PPage"), ev(KeyCode::PageUp, none), true));
+        assert!(m(&kb("none", "S-Left"), ev(KeyCode::Left, shift), false));
+        assert!(!m(&kb("none", "Left"), ev(KeyCode::Left, shift), false));
+        assert!(m(&kb("prefix", "Space"), ev(KeyCode::Char(' '), none), true));
+        assert!(m(&kb("none", "F5"), ev(KeyCode::F(5), none), false));
+    }
+
+    #[test]
+    fn later_bindings_win() {
+        let cfg = KeyConfig {
+            prefix_key: 'a',
+            bindings: vec![
+                KeyBinding { modifier: "prefix".into(), key: "x".into(), action: "kill-pane".into() },
+                KeyBinding { modifier: "prefix".into(), key: "x".into(), action: "detach".into() },
+            ],
+        };
+        let action = check_user_binding(&ev(KeyCode::Char('x'), KeyModifiers::NONE), true, &cfg);
+        assert!(matches!(action, Some(InputAction::Detach)));
+    }
 
     /// H8: Ctrl+letter maps to its ASCII control code.
     #[test]

@@ -180,12 +180,52 @@ fn config_path() -> PathBuf {
     config_dir.join("vtx").join("config.lua")
 }
 
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
+}
+
+/// Expand a leading `~/` to the home directory.
+fn expand_tilde(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => home().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// The user's tmux config, if they have one (tmux's own search order).
+fn tmux_conf_path() -> Option<PathBuf> {
+    let xdg = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home().join(".config"));
+    [home().join(".tmux.conf"), xdg.join("tmux").join("tmux.conf")]
+        .into_iter()
+        .find(|p| p.exists())
+}
+
+/// Import a tmux.conf on top of `cfg`, logging lines that couldn't be used.
+fn import_tmux_conf(path: &std::path::Path, cfg: &mut LuaConfig) -> Result<(), String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let tc = crate::tmux_compat::parse_tmux_conf_str(&source);
+    for w in &tc.warnings {
+        tracing::warn!("{}: {w}", path.display());
+    }
+    tc.apply_to(cfg);
+    Ok(())
+}
+
 /// Load the Lua configuration, returning defaults if the file doesn't exist
-/// or if any error occurs during parsing.
+/// or if any error occurs during parsing. With no `config.lua` but an
+/// existing tmux.conf, the tmux.conf is imported so tmux users start with
+/// their own prefix and bindings.
 pub fn load() -> LuaConfig {
     let path = config_path();
     if !path.exists() {
-        return LuaConfig::default();
+        let mut cfg = LuaConfig::default();
+        if let Some(tmux) = tmux_conf_path() {
+            let _ = import_tmux_conf(&tmux, &mut cfg);
+        }
+        return cfg;
     }
 
     let source = match std::fs::read_to_string(&path) {
@@ -202,10 +242,17 @@ pub fn load() -> LuaConfig {
     }
 }
 
-/// Load config from an explicit file path.
+/// Load config from an explicit file path. Anything not ending in `.lua` is
+/// read as a tmux.conf (so `source-file ~/.tmux.conf` works).
 pub fn load_from_path(path: &std::path::Path) -> Result<LuaConfig, String> {
+    let path = &expand_tilde(&path.to_string_lossy());
     if !path.exists() {
         return Err(format!("Config file not found: {}", path.display()));
+    }
+    if path.extension().is_none_or(|e| e != "lua") {
+        let mut cfg = LuaConfig::default();
+        import_tmux_conf(path, &mut cfg)?;
+        return Ok(cfg);
     }
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
@@ -233,6 +280,15 @@ fn eval_lua(source: &str) -> LuaResult<LuaConfig> {
         Ok(())
     })?;
     vtx.set("bind", bind_fn)?;
+
+    // vtx.tmux_conf(path): import a tmux.conf's prefix, shell, history
+    // limit, and bindings, e.g. `vtx.tmux_conf("~/.tmux.conf")`.
+    let tmux_ref = Arc::clone(&cfg);
+    let tmux_fn = lua.create_function(move |_lua, path: String| {
+        let mut c = tmux_ref.lock().unwrap();
+        import_tmux_conf(&expand_tilde(&path), &mut c).map_err(mlua::Error::external)
+    })?;
+    vtx.set("tmux_conf", tmux_fn)?;
 
     // Use a metatable so that `vtx.prefix = "ctrl-a"` etc. are captured.
     let cfg_for_newindex = Arc::clone(&cfg);
@@ -591,5 +647,23 @@ mod tests {
     fn test_load_from_str_empty() {
         let cfg = load_from_str("").unwrap();
         assert_eq!(cfg.prefix, "ctrl-a");
+    }
+
+    #[test]
+    fn lua_can_import_a_tmux_conf() {
+        let dir = std::env::temp_dir().join(format!("vtx-tmuxconf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("tmux.conf");
+        std::fs::write(&conf, "set -g prefix C-b\nbind g new-window -n git lazygit\n").unwrap();
+
+        let cfg = load_from_str(&format!("vtx.tmux_conf({:?})\nvtx.shell = '/bin/fish'", conf.to_str().unwrap())).unwrap();
+        assert_eq!(cfg.prefix, "ctrl-b");
+        assert_eq!(cfg.shell, "/bin/fish");
+        assert!(cfg.bindings.iter().any(|b| b.key == "g" && b.action == "new-window -n git lazygit"));
+
+        // source-file on a non-.lua path reads it as tmux.conf.
+        let cfg = load_from_path(&conf).unwrap();
+        assert_eq!(cfg.prefix, "ctrl-b");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -415,25 +415,18 @@ Hot reload updates: prefix key, keybindings, status bar segments, and colors. Ac
 
 ### tmux.conf Compatibility
 
-vtx understands common tmux configuration directives. You can import your existing setup:
+vtx reads tmux configs. If you have a `~/.tmux.conf` (or `~/.config/tmux/tmux.conf`) and no `~/.config/vtx/config.lua`, vtx imports it automatically, so you start with your own prefix and bindings. With a Lua config, import it explicitly and layer vtx settings on top:
 
-```tmux
-set -g prefix C-a
-set -g default-shell /bin/zsh
-set -g history-limit 50000
-set -g mouse on
-set -g base-index 1
-
-bind | split-window -h
-bind - split-window -v
-bind -n M-h select-pane -L
-bind -n M-l select-pane -R
-bind -n M-j select-pane -D
-bind -n M-k select-pane -U
-unbind C-b
+```lua
+vtx.tmux_conf("~/.tmux.conf")
+vtx.status_bg = "#1a1b26"
 ```
 
-Supported directives: `set -g prefix`, `set -g default-shell`, `set -g history-limit`, `set -g mouse`, `set -g base-index`, `bind`, `bind -n`, `unbind`.
+`source-file` (and `vtx source --file`) also reads any non-`.lua` file as a tmux config.
+
+Imported: `prefix`, `default-shell`, `history-limit`, and every `bind` / `unbind` (`-n`, `-r`, `-T root`/`prefix`, `\;` chains, `\` line continuations). A binding keeps its tmux command line, so anything in the [command list](#commands) works as-is. Lines vtx can't use yet (other options, `-T copy-mode-vi` tables, `run`) are skipped and logged by the server.
+
+Key matching follows tmux: `bind R` and `bind r` are different keys, and `M-H`, `M-S-h` and `vtx.bind("alt", "H", ...)` all mean Alt+Shift+h. When two bindings use the same key, the later one wins.
 
 ---
 

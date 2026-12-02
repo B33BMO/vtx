@@ -212,6 +212,7 @@ pub enum Command {
     SwapPane { dir: Direction },
     SelectLayout { preset: Option<LayoutPreset>, next: bool },
     SendKeys { target: Option<String>, literal: bool, keys: Vec<String> },
+    SendPrefix { target: Option<String> },
     DisplayMessage { target: Option<String>, print: bool, message: String },
     RunShell { command: String, background: bool },
     SourceFile { path: Option<String> },
@@ -278,6 +279,7 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("select-pane", &["selectp"], "[-LRUDl] [-t target-pane]"),
     ("select-window", &["selectw"], "[-lnp] [-t target-window]"),
     ("send-keys", &["send"], "[-l] [-t target-pane] key ..."),
+    ("send-prefix", &[], "[-t target-pane]"),
     ("set-theme", &[], "name"),
     ("show-settings", &[], ""),
     ("source-file", &["source"], "[path]"),
@@ -376,6 +378,7 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
             let a = p("lRMHX", "tN")?;
             Command::SendKeys { target: a.value('t'), literal: a.has('l'), keys: a.positional }
         }
+        "send-prefix" => Command::SendPrefix { target: p("2", "t")?.value('t') },
         "display-message" => {
             let a = p("pvaINl", "tcdF")?;
             Command::DisplayMessage { target: a.value('t'), print: a.has('p'), message: a.rest().unwrap_or_default() }

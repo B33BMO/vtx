@@ -12,3 +12,4 @@ unicode-width = { workspace = true }
 bytes = { workspace = true }
 libc = { workspace = true }
 mlua = { workspace = true }
+tracing = { workspace = true }

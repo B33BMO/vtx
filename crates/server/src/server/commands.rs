@@ -634,6 +634,12 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             }
             p.write_input(&data).map_err(|e| e.to_string())?;
         }
+        Command::SendPrefix { target } => {
+            let t = resolve_pane(st, ctx, target.as_deref())?;
+            let key = st.config.prefix.replace("ctrl-", "C-");
+            let data = command::key_bytes(&key, false);
+            pane_mut(st, t)?.write_input(&data).map_err(|e| e.to_string())?;
+        }
         Command::DisplayMessage { target, print, message } => {
             let t = resolve_pane(st, ctx, target.as_deref())?;
             let text = expand(st, t, &message);

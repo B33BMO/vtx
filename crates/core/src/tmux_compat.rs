@@ -10,6 +10,8 @@
 
 use std::path::Path;
 
+use crate::command;
+
 /// Configuration imported from a tmux.conf file.
 #[derive(Debug, Clone, Default)]
 pub struct TmuxConfig {
@@ -25,101 +27,104 @@ pub struct TmuxConfig {
     pub base_index: Option<usize>,
     /// Keybindings as (modifier, key, action) tuples, compatible with
     /// the Lua config system's `vtx.bind(modifier, key, action)` format.
+    /// Actions are tmux command lines.
     pub bindings: Vec<(String, String, String)>,
+    /// Lines that couldn't be imported, for the user to review.
+    pub warnings: Vec<String>,
 }
 
 /// Parse a tmux.conf file at the given path and return a `TmuxConfig`.
 ///
-/// If the file cannot be read, returns a default (empty) config and prints
-/// a warning to stderr.
+/// If the file cannot be read, the returned config carries a warning.
 pub fn parse_tmux_conf(path: &str) -> TmuxConfig {
-    let contents = match std::fs::read_to_string(Path::new(path)) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("vtx: warning: could not read tmux config {path}: {e}");
-            return TmuxConfig::default();
-        }
-    };
-    parse_tmux_conf_str(&contents)
+    match std::fs::read_to_string(Path::new(path)) {
+        Ok(s) => parse_tmux_conf_str(&s),
+        Err(e) => TmuxConfig {
+            warnings: vec![format!("could not read {path}: {e}")],
+            ..Default::default()
+        },
+    }
 }
 
 /// Parse tmux.conf content from a string. Useful for testing.
 pub fn parse_tmux_conf_str(source: &str) -> TmuxConfig {
     let mut config = TmuxConfig::default();
 
-    for (line_no, raw_line) in source.lines().enumerate() {
-        let line = strip_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        let tokens = tokenize(line);
-        if tokens.is_empty() {
-            continue;
-        }
-
-        match tokens[0].as_str() {
-            "set" | "set-option" => parse_set(&tokens[1..], &mut config, line_no),
-            "bind" | "bind-key" => parse_bind(&tokens[1..], &mut config, line_no),
-            "unbind" | "unbind-key" => parse_unbind(&tokens[1..], &mut config, line_no),
-            other => {
-                eprintln!(
-                    "vtx: tmux-compat: ignoring unsupported directive \
-                     '{other}' at line {ln}",
-                    ln = line_no + 1,
-                );
+    // Join `\`-continued lines, remembering where each logical line started.
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    let mut pending: Option<(usize, String)> = None;
+    for (no, raw) in source.lines().enumerate() {
+        let (start, mut text) = pending.take().unwrap_or((no, String::new()));
+        match raw.strip_suffix('\\') {
+            Some(head) if !raw.ends_with("\\\\") => {
+                text.push_str(head);
+                text.push(' ');
+                pending = Some((start, text));
             }
+            _ => {
+                text.push_str(raw);
+                lines.push((start, text));
+            }
+        }
+    }
+    lines.extend(pending);
+
+    for (line_no, line) in lines {
+        let ln = line_no + 1;
+        let commands = match command::tokenize(&line) {
+            Ok(c) => c,
+            Err(e) => {
+                config.warnings.push(format!("line {ln}: {e}"));
+                continue;
+            }
+        };
+        let Some((first, rest)) = commands.split_first() else { continue };
+        let args = &first[1..];
+        match first[0].as_str() {
+            "set" | "set-option" | "setw" | "set-window-option" => parse_set(args, &mut config, ln),
+            // `bind` swallows the rest of the line, including `\;`-separated
+            // follow-on commands, as the bound command list.
+            "bind" | "bind-key" => parse_bind(args, rest, &mut config, ln),
+            "unbind" | "unbind-key" => parse_unbind(args, &mut config, ln),
+            other => config.warnings.push(format!("line {ln}: ignoring unsupported directive '{other}'")),
         }
     }
 
     config
 }
 
+impl TmuxConfig {
+    /// Merge the imported settings into a vtx config. Imported bindings are
+    /// appended, and the client lets later bindings win, so they override
+    /// the defaults (and a later `vtx.bind` overrides them).
+    pub fn apply_to(&self, cfg: &mut crate::lua_config::LuaConfig) {
+        if let Some(p) = &self.prefix {
+            cfg.prefix = p.clone();
+        }
+        if let Some(s) = &self.default_shell {
+            cfg.shell = s.clone();
+        }
+        if let Some(n) = self.scrollback {
+            cfg.scrollback = n;
+        }
+        for (modifier, key, action) in &self.bindings {
+            // Later bindings for the same key replace earlier ones.
+            cfg.bindings.retain(|b| !(b.modifier == *modifier && b.key == *key));
+            cfg.bindings.push(crate::lua_config::KeyBinding {
+                modifier: modifier.clone(),
+                key: key.clone(),
+                action: action.clone(),
+            });
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Strip a trailing `# comment` portion from a line, respecting quotes.
-fn strip_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    for (i, ch) in line.char_indices() {
-        match ch {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => return &line[..i],
-            _ => {}
-        }
-    }
-    line
-}
-
-/// Simple shell-style tokeniser: splits on whitespace, respects double quotes.
-fn tokenize(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quote = false;
-    let mut chars = line.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => in_quote = !in_quote,
-            ' ' | '\t' if !in_quote => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
-}
-
 /// Handle `set [-g] <option> <value>`.
-fn parse_set(args: &[String], config: &mut TmuxConfig, line_no: usize) {
+fn parse_set(args: &[String], config: &mut TmuxConfig, ln: usize) {
     // Skip flags like -g, -s, -w, -u, etc.
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
@@ -135,15 +140,11 @@ fn parse_set(args: &[String], config: &mut TmuxConfig, line_no: usize) {
     let value = &args[i + 1];
 
     match option.as_str() {
-        "prefix" | "prefix2" => {
-            config.prefix = Some(tmux_key_to_vtx_key(value));
-        }
-        "default-shell" | "default-command" => {
-            config.default_shell = Some(value.clone());
-        }
+        "prefix" => config.prefix = Some(tmux_key_to_vtx_key(value)),
+        "default-shell" => config.default_shell = Some(value.clone()),
         "history-limit" => {
             if let Ok(n) = value.parse::<usize>() {
-                config.scrollback = Some(n);
+                config.scrollback = Some(n.min(1_000_000));
             }
         }
         "base-index" => {
@@ -156,18 +157,12 @@ fn parse_set(args: &[String], config: &mut TmuxConfig, line_no: usize) {
             "off" | "no" | "false" | "0" => config.mouse = Some(false),
             _ => {}
         },
-        _ => {
-            eprintln!(
-                "vtx: tmux-compat: ignoring unsupported set option \
-                 '{option}' at line {ln}",
-                ln = line_no + 1,
-            );
-        }
+        _ => config.warnings.push(format!("line {ln}: ignoring unsupported option '{option}'")),
     }
 }
 
-/// Handle `bind [-n] [-r] <key> <command> [args...]`.
-fn parse_bind(args: &[String], config: &mut TmuxConfig, line_no: usize) {
+/// Handle `bind [-n] [-r] [-T table] <key> <command> [args...] [; more...]`.
+fn parse_bind(args: &[String], more: &[Vec<String>], config: &mut TmuxConfig, ln: usize) {
     let mut no_prefix = false;
     let mut i = 0;
 
@@ -175,55 +170,48 @@ fn parse_bind(args: &[String], config: &mut TmuxConfig, line_no: usize) {
     while i < args.len() && args[i].starts_with('-') && args[i].len() > 1 {
         match args[i].as_str() {
             "-n" => no_prefix = true,
-            "-r" | "-T" => {
-                // -r means repeatable; -T names a key table; skip next arg for -T.
-                if args[i] == "-T" {
-                    i += 1; // skip table name
-                    // If the table is "root", it's equivalent to -n.
-                    if i < args.len() && args[i] == "root" {
-                        no_prefix = true;
+            "-T" => {
+                i += 1;
+                match args.get(i).map(String::as_str) {
+                    Some("root") => no_prefix = true,
+                    Some("prefix") => {}
+                    // copy-mode tables etc. have no vtx equivalent yet.
+                    Some(table) => {
+                        config.warnings.push(format!("line {ln}: ignoring binding in key table '{table}'"));
+                        return;
                     }
+                    None => return,
                 }
             }
-            _ => {} // ignore unknown flags
+            "-N" => i += 1, // note text
+            _ => {}         // -r (repeat) and friends
         }
         i += 1;
     }
 
-    if i >= args.len() {
+    let Some(tmux_key) = args.get(i) else { return };
+    let command_parts = &args[i + 1..];
+    if command_parts.is_empty() {
         return;
     }
-
-    let tmux_key = &args[i];
-    i += 1;
-
-    if i >= args.len() {
-        return;
-    }
-
-    // Remaining tokens form the tmux command + arguments.
-    let command_parts = &args[i..];
 
     let (modifier, key) = parse_tmux_key_spec(tmux_key, no_prefix);
-    let action = map_tmux_command_to_action(command_parts);
-
-    match action {
-        Some(act) => {
-            config.bindings.push((modifier, key, act));
-        }
-        None => {
-            let cmd_str = command_parts.join(" ");
-            eprintln!(
-                "vtx: tmux-compat: ignoring unsupported bind command \
-                 '{cmd_str}' at line {ln}",
-                ln = line_no + 1,
-            );
-        }
+    let quote_all = |argv: &[String]| argv.iter().map(|a| command::quote(a)).collect::<Vec<_>>().join(" ");
+    let mut action = quote_all(command_parts);
+    for cmd in more {
+        action.push_str(" ; ");
+        action.push_str(&quote_all(cmd));
     }
+    if let Err(e) = command::parse(&action) {
+        // Keep the binding: pressing it shows the error, which beats a key
+        // that silently does nothing.
+        config.warnings.push(format!("line {ln}: binding for {tmux_key}: {e}"));
+    }
+    config.bindings.push((modifier, key, action));
 }
 
 /// Handle `unbind [-n] <key>`.
-fn parse_unbind(args: &[String], config: &mut TmuxConfig, _line_no: usize) {
+fn parse_unbind(args: &[String], config: &mut TmuxConfig, _ln: usize) {
     let mut no_prefix = false;
     let mut i = 0;
 
@@ -335,8 +323,8 @@ fn normalise_key_name(name: &str) -> String {
         }
         // Function keys.
         s if s.starts_with('F') && s[1..].parse::<u32>().is_ok() => s.to_string(),
-        // Single character: lowercase it for consistency.
-        s if s.len() == 1 => s.to_lowercase(),
+        // Single characters keep their case: `bind R` and `bind r` differ.
+        s if s.chars().count() == 1 => s.to_string(),
         // Anything else: pass through.
         s => s.to_string(),
     }
@@ -367,303 +355,104 @@ fn tmux_key_to_vtx_key(tmux_key: &str) -> String {
     parts.join("-").to_lowercase()
 }
 
-/// Map a tmux command (with arguments) to a vtx action string.
-///
-/// Returns `None` for commands we don't recognise, so the caller can
-/// emit a warning.
-fn map_tmux_command_to_action(parts: &[String]) -> Option<String> {
-    if parts.is_empty() {
-        return None;
-    }
-
-    let cmd = parts[0].as_str();
-    let args = &parts[1..];
-
-    match cmd {
-        "split-window" => {
-            if args.iter().any(|a| a == "-h") {
-                Some("split-horizontal".into())
-            } else {
-                // Default (or -v) is vertical split.
-                Some("split-vertical".into())
-            }
-        }
-        "select-pane" => {
-            for arg in args {
-                match arg.as_str() {
-                    "-L" => return Some("focus-left".into()),
-                    "-R" => return Some("focus-right".into()),
-                    "-U" => return Some("focus-up".into()),
-                    "-D" => return Some("focus-down".into()),
-                    _ => {}
-                }
-            }
-            Some("focus-next-pane".into())
-        }
-        "resize-pane" => {
-            // Optionally capture the size argument.
-            let amount = args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .next()
-                .map(|s| s.as_str())
-                .unwrap_or("1");
-            for arg in args {
-                match arg.as_str() {
-                    "-L" => return Some(format!("resize-left {amount}")),
-                    "-R" => return Some(format!("resize-right {amount}")),
-                    "-U" => return Some(format!("resize-up {amount}")),
-                    "-D" => return Some(format!("resize-down {amount}")),
-                    _ => {}
-                }
-            }
-            None
-        }
-        "kill-pane" => Some("close-pane".into()),
-        "kill-window" => Some("close-window".into()),
-        "new-window" => Some("new-window".into()),
-        "next-window" => Some("next-window".into()),
-        "previous-window" => Some("previous-window".into()),
-        "last-window" => Some("last-window".into()),
-        "select-window" => {
-            // `select-window -t :1` etc.
-            for (i, arg) in args.iter().enumerate() {
-                if arg == "-t" {
-                    if let Some(target) = args.get(i + 1) {
-                        let win_idx = target.trim_start_matches(':');
-                        return Some(format!("select-window {win_idx}"));
-                    }
-                }
-            }
-            None
-        }
-        "copy-mode" => Some("enter-copy-mode".into()),
-        "paste-buffer" => Some("paste".into()),
-        "detach-client" | "detach" => Some("detach".into()),
-        "send-prefix" => Some("send-prefix".into()),
-        "display-message" => Some("display-message".into()),
-        "command-prompt" => Some("command-prompt".into()),
-        "list-keys" => Some("list-keys".into()),
-        "source-file" | "source" => Some("reload-config".into()),
-        _ => None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_strip_comment() {
-        assert_eq!(strip_comment("set -g prefix C-a  # prefix key").trim(), "set -g prefix C-a");
-        assert_eq!(strip_comment("# full line comment"), "");
-        assert_eq!(strip_comment("bind | split-window -h"), "bind | split-window -h");
+    fn b(m: &str, k: &str, a: &str) -> (String, String, String) {
+        (m.into(), k.into(), a.into())
     }
 
     #[test]
-    fn test_tokenize() {
-        let tokens = tokenize(r#"set -g default-shell "/bin/my shell""#);
-        assert_eq!(tokens, vec!["set", "-g", "default-shell", "/bin/my shell"]);
-    }
-
-    #[test]
-    fn test_parse_prefix() {
-        let cfg = parse_tmux_conf_str("set -g prefix C-a");
-        assert_eq!(cfg.prefix, Some("ctrl-a".into()));
-    }
-
-    #[test]
-    fn test_parse_default_shell() {
-        let cfg = parse_tmux_conf_str("set -g default-shell /bin/zsh");
-        assert_eq!(cfg.default_shell, Some("/bin/zsh".into()));
-    }
-
-    #[test]
-    fn test_parse_history_limit() {
-        let cfg = parse_tmux_conf_str("set -g history-limit 100000");
-        assert_eq!(cfg.scrollback, Some(100_000));
-    }
-
-    #[test]
-    fn test_parse_mouse() {
-        let cfg = parse_tmux_conf_str("set -g mouse on");
-        assert_eq!(cfg.mouse, Some(true));
-
-        let cfg = parse_tmux_conf_str("set -g mouse off");
-        assert_eq!(cfg.mouse, Some(false));
-    }
-
-    #[test]
-    fn test_parse_base_index() {
-        let cfg = parse_tmux_conf_str("set -g base-index 1");
-        assert_eq!(cfg.base_index, Some(1));
-    }
-
-    #[test]
-    fn test_bind_split_horizontal() {
-        let cfg = parse_tmux_conf_str("bind | split-window -h");
-        assert_eq!(cfg.bindings.len(), 1);
-        assert_eq!(cfg.bindings[0], ("prefix".into(), "|".into(), "split-horizontal".into()));
-    }
-
-    #[test]
-    fn test_bind_split_vertical() {
-        let cfg = parse_tmux_conf_str("bind - split-window -v");
-        assert_eq!(cfg.bindings.len(), 1);
-        assert_eq!(cfg.bindings[0], ("prefix".into(), "-".into(), "split-vertical".into()));
-    }
-
-    #[test]
-    fn test_bind_select_pane() {
+    fn settings() {
         let cfg = parse_tmux_conf_str(
-            "bind h select-pane -L\n\
-             bind j select-pane -D\n\
-             bind k select-pane -U\n\
-             bind l select-pane -R",
+            "set -g prefix C-a  # comment\n\
+             set -g default-shell \"/bin/my shell\"\n\
+             set -g history-limit 100000\n\
+             set -g mouse on\n\
+             set -g base-index 1",
         );
-        assert_eq!(cfg.bindings.len(), 4);
-        assert_eq!(cfg.bindings[0].2, "focus-left");
-        assert_eq!(cfg.bindings[1].2, "focus-down");
-        assert_eq!(cfg.bindings[2].2, "focus-up");
-        assert_eq!(cfg.bindings[3].2, "focus-right");
-        // All should be prefix-bound.
-        for b in &cfg.bindings {
-            assert_eq!(b.0, "prefix");
+        assert_eq!(cfg.prefix, Some("ctrl-a".into()));
+        assert_eq!(cfg.default_shell, Some("/bin/my shell".into()));
+        assert_eq!(cfg.scrollback, Some(100_000));
+        assert_eq!(cfg.mouse, Some(true));
+        assert_eq!(cfg.base_index, Some(1));
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+    }
+
+    #[test]
+    fn binds_keep_tmux_command_lines() {
+        let cfg = parse_tmux_conf_str(
+            "bind | split-window -h -c '#{pane_current_path}'\n\
+             bind -n M-h select-pane -L\n\
+             bind -n M-Left select-pane -L\n\
+             bind -r H resize-pane -L 5\n\
+             bind C-c new-window\n\
+             bind -T root M-n next-window",
+        );
+        assert_eq!(cfg.bindings, vec![
+            b("prefix", "|", "split-window -h -c '#{pane_current_path}'"),
+            b("alt", "h", "select-pane -L"),
+            b("alt", "Left", "select-pane -L"),
+            b("prefix", "H", "resize-pane -L 5"),
+            b("prefix", "ctrl-c", "new-window"),
+            b("alt", "n", "next-window"),
+        ]);
+        for (_, _, action) in &cfg.bindings {
+            command::parse(action).unwrap();
         }
     }
 
     #[test]
-    fn test_bind_no_prefix_alt() {
-        let cfg = parse_tmux_conf_str("bind -n M-h select-pane -L");
-        assert_eq!(cfg.bindings.len(), 1);
-        assert_eq!(cfg.bindings[0], ("alt".into(), "h".into(), "focus-left".into()));
-    }
-
-    #[test]
-    fn test_bind_no_prefix_alt_arrow() {
-        let cfg = parse_tmux_conf_str("bind -n M-Left select-pane -L");
-        assert_eq!(cfg.bindings.len(), 1);
-        assert_eq!(cfg.bindings[0], ("alt".into(), "Left".into(), "focus-left".into()));
-    }
-
-    #[test]
-    fn test_bind_alt_shift_resize() {
-        let cfg = parse_tmux_conf_str("bind -n M-S-H resize-pane -L 5");
-        assert_eq!(cfg.bindings.len(), 1);
-        assert_eq!(cfg.bindings[0].0, "alt-shift");
-        assert_eq!(cfg.bindings[0].1, "h");
-        assert_eq!(cfg.bindings[0].2, "resize-left 5");
-    }
-
-    #[test]
-    fn test_bind_kill_pane() {
-        let cfg = parse_tmux_conf_str("bind x kill-pane");
-        assert_eq!(cfg.bindings[0], ("prefix".into(), "x".into(), "close-pane".into()));
-    }
-
-    #[test]
-    fn test_unbind() {
+    fn bind_with_chained_commands_and_continuations() {
         let cfg = parse_tmux_conf_str(
-            "bind x kill-pane\n\
-             unbind x",
+            "bind r source-file ~/.tmux.conf \\; display 'Reloaded!'\n\
+             bind s \\\n  split-window -v",
         );
-        assert!(cfg.bindings.is_empty());
+        assert_eq!(cfg.bindings, vec![
+            b("prefix", "r", "source-file ~/.tmux.conf ; display Reloaded!"),
+            b("prefix", "s", "split-window -v"),
+        ]);
     }
 
     #[test]
-    fn test_unbind_ctrl_b() {
-        // `unbind C-b` should remove any prefix binding for ctrl-b.
-        let cfg = parse_tmux_conf_str("unbind C-b");
-        // Just ensure it doesn't panic; there's nothing to remove.
+    fn copy_mode_tables_are_skipped_not_bound_to_prefix() {
+        let cfg = parse_tmux_conf_str("bind -T copy-mode-vi v send -X begin-selection");
         assert!(cfg.bindings.is_empty());
+        assert_eq!(cfg.warnings.len(), 1);
     }
 
     #[test]
-    fn test_comments_and_blank_lines() {
-        let input = "\
-# This is a comment
-set -g prefix C-a
-
-# Another comment
-bind | split-window -h
-";
-        let cfg = parse_tmux_conf_str(input);
-        assert_eq!(cfg.prefix, Some("ctrl-a".into()));
+    fn unknown_commands_are_bound_but_warned() {
+        let cfg = parse_tmux_conf_str("bind y frobnicate");
         assert_eq!(cfg.bindings.len(), 1);
+        assert!(cfg.warnings[0].contains("unknown command: frobnicate"));
     }
 
     #[test]
-    fn test_unsupported_directives_ignored() {
-        // These should not panic, just emit warnings.
+    fn unbind_removes() {
+        let cfg = parse_tmux_conf_str("bind x kill-pane\nunbind x\nunbind C-b");
+        assert!(cfg.bindings.is_empty());
+    }
+
+    #[test]
+    fn unsupported_directives_warn() {
         let cfg = parse_tmux_conf_str(
             "set -g status-style bg=green\n\
-             set-window-option -g automatic-rename on\n\
              run-shell ~/something.sh",
         );
-        // Only verifiable side-effect: no bindings or settings set.
         assert!(cfg.prefix.is_none());
-        assert!(cfg.bindings.is_empty());
+        assert_eq!(cfg.warnings.len(), 2);
     }
 
     #[test]
-    fn test_full_config() {
-        let input = "\
-# Remap prefix
-set -g prefix C-a
-unbind C-b
-
-# Shell & scrollback
-set -g default-shell /bin/zsh
-set -g history-limit 100000
-set -g base-index 1
-set -g mouse on
-
-# Splits
-bind | split-window -h
-bind - split-window -v
-
-# Navigation
-bind h select-pane -L
-bind j select-pane -D
-bind k select-pane -U
-bind l select-pane -R
-
-# No-prefix alt navigation
-bind -n M-h select-pane -L
-bind -n M-j select-pane -D
-
-# Resize
-bind -n M-S-H resize-pane -L 5
-
-# Close
-bind x kill-pane
-";
-        let cfg = parse_tmux_conf_str(input);
-        assert_eq!(cfg.prefix, Some("ctrl-a".into()));
-        assert_eq!(cfg.default_shell, Some("/bin/zsh".into()));
-        assert_eq!(cfg.scrollback, Some(100_000));
-        assert_eq!(cfg.base_index, Some(1));
-        assert_eq!(cfg.mouse, Some(true));
-        // 4 prefix pane nav + 2 splits + 2 alt nav + 1 resize + 1 kill = 10
-        assert_eq!(cfg.bindings.len(), 10);
-    }
-
-    #[test]
-    fn test_tmux_key_to_vtx_key() {
-        assert_eq!(tmux_key_to_vtx_key("C-a"), "ctrl-a");
-        assert_eq!(tmux_key_to_vtx_key("C-b"), "ctrl-b");
-        assert_eq!(tmux_key_to_vtx_key("M-a"), "alt-a");
-        assert_eq!(tmux_key_to_vtx_key("C-M-a"), "ctrl-alt-a");
-    }
-
-    #[test]
-    fn test_empty_input() {
-        let cfg = parse_tmux_conf_str("");
-        assert!(cfg.prefix.is_none());
-        assert!(cfg.bindings.is_empty());
+    fn apply_overrides_defaults() {
+        let mut lua = crate::lua_config::LuaConfig::default();
+        let cfg = parse_tmux_conf_str("set -g prefix C-b\nbind | split-window -h");
+        cfg.apply_to(&mut lua);
+        assert_eq!(lua.prefix, "ctrl-b");
+        let pipe: Vec<_> = lua.bindings.iter().filter(|b| b.modifier == "prefix" && b.key == "|").collect();
+        assert_eq!(pipe.len(), 1);
+        assert_eq!(pipe[0].action, "split-window -h");
     }
 }
