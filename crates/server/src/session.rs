@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::time::Instant;
 use vtx_core::ipc::{LayoutPreset, PopupRect};
+use vtx_core::options::{self, Options};
 use vtx_core::{PaneId, SessionId};
 use vtx_layout::{LayoutNode, Rect, SplitDir};
 
@@ -20,6 +22,82 @@ pub struct Window {
     /// Name the window after its focused pane's running program (tmux's
     /// automatic-rename). Cleared when the window is renamed explicitly.
     pub auto_name: bool,
+    /// Window options set on this window (`set-window-option`); unset ones
+    /// fall back to the global options.
+    pub options: Options,
+    /// Activity/bell/silence alert state.
+    pub alerts: WindowAlerts,
+}
+
+/// Alerts raised on a window while it isn't the active one (tmux's
+/// monitor-activity, monitor-bell, monitor-silence). They clear when the
+/// window is selected.
+#[derive(Debug, Clone)]
+pub struct WindowAlerts {
+    pub activity: bool,
+    pub bell: bool,
+    pub silence: bool,
+    /// When a pane in the window last produced output.
+    pub last_output: Instant,
+    /// The silence timer fires once per quiet spell; output re-arms it.
+    pub silence_armed: bool,
+}
+
+impl Default for WindowAlerts {
+    fn default() -> Self {
+        WindowAlerts { activity: false, bell: false, silence: false, last_output: Instant::now(), silence_armed: true }
+    }
+}
+
+impl WindowAlerts {
+    pub fn any(&self) -> bool {
+        self.activity || self.bell || self.silence
+    }
+
+    pub fn clear(&mut self) {
+        self.activity = false;
+        self.bell = false;
+        self.silence = false;
+    }
+}
+
+impl Window {
+    /// Look up a window option: this window's value, else `global`'s, else
+    /// the default.
+    pub fn flag(&self, global: &Options, name: &str) -> bool {
+        options::flag(&[&self.options, global], name)
+    }
+
+    pub fn number(&self, global: &Options, name: &str) -> i64 {
+        options::number(&[&self.options, global], name)
+    }
+
+    /// The panes input aimed at `target` should reach: with
+    /// synchronize-panes on, every live tiled pane in the window (`target`
+    /// first); otherwise just `target`. A popup is never synchronized.
+    pub fn input_targets(&self, target: PaneId, global: &Options) -> Vec<PaneId> {
+        let tiled = self.layout.pane_ids();
+        if !self.flag(global, "synchronize-panes") || !tiled.contains(&target) {
+            return vec![target];
+        }
+        let mut out = vec![target];
+        out.extend(
+            tiled
+                .into_iter()
+                .filter(|id| *id != target && self.panes.get(id).is_some_and(|p| !p.dead)),
+        );
+        out
+    }
+
+    /// Write `data` to `target` and, when synchronized, to the window's
+    /// other live panes.
+    pub fn write_input(&mut self, target: PaneId, data: &[u8], global: &Options) {
+        for id in self.input_targets(target, global) {
+            if let Some(p) = self.panes.get_mut(&id) {
+                let _ = p.write_input(data);
+            }
+        }
+    }
 }
 
 pub struct Session {
@@ -41,6 +119,10 @@ pub struct Session {
     seen_focus: (usize, PaneId),
     pub last_window: Option<usize>,
     pub last_pane: Option<PaneId>,
+    /// Session options (`set-option` without -g, e.g. visual-bell).
+    pub options: Options,
+    /// Bumped each time a bell should reach attached clients' terminals.
+    pub bell_seq: u64,
 }
 
 impl Session {
@@ -62,6 +144,8 @@ impl Session {
             zoomed_pane: None,
             popup: None,
             current_preset: None,
+            options: Default::default(),
+            alerts: Default::default(),
             auto_name: true,
         };
 
@@ -77,6 +161,8 @@ impl Session {
             seen_focus: (0, pane_id),
             last_window: None,
             last_pane: None,
+            options: Options::default(),
+            bell_seq: 0,
         }
     }
 
@@ -228,6 +314,7 @@ impl Session {
     /// Record the current focus, remembering the previous window/pane when it
     /// changed. Called after anything that may move focus.
     pub fn note_focus(&mut self) {
+        self.clear_active_alerts();
         let Some(win) = self.windows.get(self.active_window) else { return };
         let now = (self.active_window, win.focused_pane);
         if now != self.seen_focus {
@@ -237,6 +324,18 @@ impl Session {
                 self.last_pane = Some(self.seen_focus.1);
             }
             self.seen_focus = now;
+        }
+    }
+
+    /// Clear the alerts of the active window (selecting a window
+    /// acknowledges them). Returns true if any were set.
+    pub fn clear_active_alerts(&mut self) -> bool {
+        match self.windows.get_mut(self.active_window) {
+            Some(w) if w.alerts.any() => {
+                w.alerts.clear();
+                true
+            }
+            _ => false,
         }
     }
 

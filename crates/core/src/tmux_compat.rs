@@ -2,7 +2,9 @@
 //! into vtx-compatible configuration.
 //!
 //! Supports a practical subset of tmux directives:
-//! - `set -g <option> <value>` for prefix, default-shell, history-limit, base-index, mouse
+//! - `set -g <option> <value>` for prefix, default-shell, history-limit, base-index, mouse,
+//!   status-left/right, window-status(-current)-format, and the options in
+//!   `crate::options` (monitor-activity, monitor-bell, synchronize-panes, ...)
 //! - `bind [-n] <key> <command> [args...]` for keybindings
 //! - `unbind <key>` to remove a binding
 //! - Comments (`#`) and blank lines are ignored
@@ -27,6 +29,14 @@ pub struct TmuxConfig {
     pub base_index: Option<usize>,
     /// Base index for panes.
     pub pane_base_index: Option<usize>,
+    /// tmux formats for the status bar (`status-left`, `status-right`,
+    /// `window-status-format`, `window-status-current-format`).
+    pub status_left: Option<String>,
+    pub status_right: Option<String>,
+    pub window_format: Option<String>,
+    pub window_current_format: Option<String>,
+    /// Global values for options in `crate::options`.
+    pub options: crate::options::Options,
     /// Keybindings as (modifier, key, action) tuples, compatible with
     /// the Lua config system's `vtx.bind(modifier, key, action)` format.
     /// Actions are tmux command lines.
@@ -115,6 +125,29 @@ impl TmuxConfig {
         if let Some(n) = self.pane_base_index {
             cfg.pane_base_index = n;
         }
+        // A tmux format becomes one segment in the bar's own colours; its
+        // `#[fg=...]` styles are applied when the bar is drawn.
+        let segment = |text: &str| crate::lua_config::SegmentDef {
+            text: text.to_string(),
+            fg: cfg.status_fg,
+            bg: cfg.status_bar.bg,
+            bold: false,
+        };
+        if let Some(f) = &self.status_left {
+            cfg.status_bar.left = if f.is_empty() { vec![] } else { vec![segment(f)] };
+        }
+        if let Some(f) = &self.status_right {
+            cfg.status_bar.right = if f.is_empty() { vec![] } else { vec![segment(f)] };
+        }
+        if let Some(f) = &self.window_format {
+            cfg.status_bar.window_format = Some(f.clone());
+        }
+        if let Some(f) = &self.window_current_format {
+            cfg.status_bar.window_current_format = Some(f.clone());
+        }
+        for (name, value) in self.options.iter() {
+            cfg.options.set(name, value.clone());
+        }
         for (modifier, key, action) in &self.bindings {
             // Later bindings for the same key replace earlier ones.
             cfg.bindings.retain(|b| !(b.modifier == *modifier && b.key == *key));
@@ -133,10 +166,23 @@ impl TmuxConfig {
 
 /// Handle `set [-g] <option> <value>`.
 fn parse_set(args: &[String], config: &mut TmuxConfig, ln: usize) {
-    // Skip flags like -g, -s, -w, -u, etc.
+    // Skip flags like -g, -s, -w, -u, etc. (-a appends to a string option).
     let mut i = 0;
+    let mut append = false;
     while i < args.len() && args[i].starts_with('-') {
+        append |= args[i].contains('a');
         i += 1;
+    }
+
+    // A flag option with no value toggles, as in tmux.
+    if i + 1 == args.len()
+        && let Some(def) = crate::options::find(&args[i])
+        && def.kind == crate::options::Kind::Flag
+    {
+        if let Err(e) = config.options.set_str(def.name, None) {
+            config.warnings.push(format!("line {ln}: {e}"));
+        }
+        return;
     }
 
     if i + 1 >= args.len() {
@@ -170,6 +216,25 @@ fn parse_set(args: &[String], config: &mut TmuxConfig, ln: usize) {
             "off" | "no" | "false" | "0" => config.mouse = Some(false),
             _ => {}
         },
+        "status-left" | "status-right" | "window-status-format" | "window-status-current-format" => {
+            let slot = match option.as_str() {
+                "status-left" => &mut config.status_left,
+                "status-right" => &mut config.status_right,
+                "window-status-format" => &mut config.window_format,
+                _ => &mut config.window_current_format,
+            };
+            match slot {
+                Some(cur) if append => cur.push_str(value),
+                _ => *slot = Some(value.clone()),
+            }
+        }
+        // tmux's visual-bell also takes `both`; vtx shows the message either way.
+        "visual-bell" if value == "both" => config.options.set(option, crate::options::OptionValue::Flag(true)),
+        name if crate::options::find(name).is_some() => {
+            if let Err(e) = config.options.set_str(name, Some(value)) {
+                config.warnings.push(format!("line {ln}: {e}"));
+            }
+        }
         _ => config.warnings.push(format!("line {ln}: ignoring unsupported option '{option}'")),
     }
 }
@@ -456,6 +521,36 @@ mod tests {
         );
         assert!(cfg.prefix.is_none());
         assert_eq!(cfg.warnings.len(), 2);
+    }
+
+    #[test]
+    fn status_formats_and_alert_options() {
+        let cfg = parse_tmux_conf_str(
+            "set -g status-left '#[fg=green]#S '\n\
+             set -ga status-left '#I'\n\
+             set -g status-right '#{?client_prefix,PFX,} %H:%M'\n\
+             setw -g window-status-format '#I:#W#F'\n\
+             setw -g window-status-current-format '[#I:#W#F]'\n\
+             setw -g monitor-activity on\n\
+             setw -g monitor-bell off\n\
+             setw -g monitor-silence 30\n\
+             setw -g synchronize-panes\n\
+             set -g visual-bell both",
+        );
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        assert_eq!(cfg.status_left.as_deref(), Some("#[fg=green]#S #I"));
+        let mut lua = crate::lua_config::LuaConfig::default();
+        cfg.apply_to(&mut lua);
+        assert_eq!(lua.status_bar.left.len(), 1);
+        assert_eq!(lua.status_bar.right[0].text, "#{?client_prefix,PFX,} %H:%M");
+        assert_eq!(lua.status_bar.window_format.as_deref(), Some("#I:#W#F"));
+        assert_eq!(lua.status_bar.window_current_format.as_deref(), Some("[#I:#W#F]"));
+        let o = [&lua.options];
+        assert!(crate::options::flag(&o, "monitor-activity"));
+        assert!(!crate::options::flag(&o, "monitor-bell"));
+        assert_eq!(crate::options::number(&o, "monitor-silence"), 30);
+        assert!(crate::options::flag(&o, "synchronize-panes"));
+        assert!(crate::options::flag(&o, "visual-bell"));
     }
 
     #[test]

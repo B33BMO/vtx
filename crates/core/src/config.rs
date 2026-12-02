@@ -27,6 +27,9 @@ pub struct Config {
     pub base_index: usize,
     #[serde(default)]
     pub pane_base_index: usize,
+    /// Global option values (`set -g` in tmux.conf, `vtx.set_option`).
+    #[serde(default)]
+    pub options: crate::options::Options,
 }
 
 impl Default for Config {
@@ -46,6 +49,7 @@ impl Default for Config {
             animations: lua_cfg.animations,
             base_index: lua_cfg.base_index,
             pane_base_index: lua_cfg.pane_base_index,
+            options: lua_cfg.options,
         }
     }
 }
@@ -63,6 +67,7 @@ impl Config {
         self.animations = lua_cfg.animations;
         self.base_index = lua_cfg.base_index;
         self.pane_base_index = lua_cfg.pane_base_index;
+        self.options = lua_cfg.options;
     }
 }
 

@@ -50,6 +50,13 @@ pub struct StatusBarConfig {
     pub left: Vec<SegmentDef>,
     pub right: Vec<SegmentDef>,
     pub bg: Color,
+    /// tmux `window-status-format` / `window-status-current-format`: when
+    /// set, each window tab in `#{windows}` is this format expanded for that
+    /// window.
+    #[serde(default)]
+    pub window_format: Option<String>,
+    #[serde(default)]
+    pub window_current_format: Option<String>,
 }
 
 impl Default for StatusBarConfig {
@@ -96,6 +103,8 @@ impl Default for StatusBarConfig {
                 },
             ],
             bg: Color(0x1a, 0x1b, 0x26),
+            window_format: None,
+            window_current_format: None,
         }
     }
 }
@@ -133,6 +142,8 @@ pub struct LuaConfig {
     /// pane-base-index).
     pub base_index: usize,
     pub pane_base_index: usize,
+    /// Global option values (`vtx.set_option`, tmux.conf `set -g`).
+    pub options: crate::options::Options,
 }
 
 impl Default for LuaConfig {
@@ -148,6 +159,7 @@ impl Default for LuaConfig {
             animations: AnimationConfig::default(),
             base_index: 0,
             pane_base_index: 0,
+            options: Default::default(),
         }
     }
 }
@@ -296,6 +308,23 @@ fn eval_lua(source: &str) -> LuaResult<LuaConfig> {
     })?;
     vtx.set("tmux_conf", tmux_fn)?;
 
+    // vtx.set_option(name, value): a global tmux-style option, e.g.
+    // `vtx.set_option("monitor-activity", "on")`. Booleans and numbers are
+    // accepted as well as strings.
+    let opt_ref = Arc::clone(&cfg);
+    let opt_fn = lua.create_function(move |_lua, (name, value): (String, LuaValue)| {
+        let value = match value {
+            LuaValue::Boolean(b) => Some(if b { "on".to_string() } else { "off".to_string() }),
+            LuaValue::Integer(n) => Some(n.to_string()),
+            LuaValue::Number(n) => Some((n as i64).to_string()),
+            LuaValue::String(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        };
+        let mut c = opt_ref.lock().unwrap();
+        c.options.set_str(&name, value.as_deref()).map_err(mlua::Error::external)
+    })?;
+    vtx.set("set_option", opt_fn)?;
+
     // Use a metatable so that `vtx.prefix = "ctrl-a"` etc. are captured.
     let cfg_for_newindex = Arc::clone(&cfg);
     let meta = lua.create_table()?;
@@ -347,6 +376,16 @@ fn eval_lua(source: &str) -> LuaResult<LuaConfig> {
                     if let LuaValue::Table(tbl) = value {
                         if let Ok(segments) = parse_segment_defs(&tbl) {
                             c.status_bar.right = segments;
+                        }
+                    }
+                }
+                "window_status_format" | "window_status_current_format" => {
+                    if let LuaValue::String(s) = value {
+                        let s = Some(s.to_string_lossy().to_string());
+                        if key == "window_status_format" {
+                            c.status_bar.window_format = s;
+                        } else {
+                            c.status_bar.window_current_format = s;
                         }
                     }
                 }
@@ -463,6 +502,8 @@ pub fn builtin_themes() -> Vec<Theme> {
                     SegmentDef { text: " #{time} ".into(), fg: Color(0x1e, 0x1e, 0x2e), bg: Color(0x89, 0xb4, 0xfa), bold: true },
                 ],
                 bg: Color(0x1e, 0x1e, 0x2e),
+                window_format: None,
+                window_current_format: None,
             },
         },
         Theme {
@@ -481,6 +522,8 @@ pub fn builtin_themes() -> Vec<Theme> {
                     SegmentDef { text: " #{time} ".into(), fg: Color(0x28, 0x28, 0x28), bg: Color(0xfe, 0x80, 0x19), bold: true },
                 ],
                 bg: Color(0x28, 0x28, 0x28),
+                window_format: None,
+                window_current_format: None,
             },
         },
         Theme {
@@ -499,6 +542,8 @@ pub fn builtin_themes() -> Vec<Theme> {
                     SegmentDef { text: " #{time} ".into(), fg: Color(0x28, 0x2a, 0x36), bg: Color(0xbd, 0x93, 0xf9), bold: true },
                 ],
                 bg: Color(0x28, 0x2a, 0x36),
+                window_format: None,
+                window_current_format: None,
             },
         },
         Theme {
@@ -517,6 +562,8 @@ pub fn builtin_themes() -> Vec<Theme> {
                     SegmentDef { text: " #{time} ".into(), fg: Color(0x2e, 0x34, 0x40), bg: Color(0x88, 0xc0, 0xd0), bold: true },
                 ],
                 bg: Color(0x2e, 0x34, 0x40),
+                window_format: None,
+                window_current_format: None,
             },
         },
         Theme {
@@ -535,6 +582,8 @@ pub fn builtin_themes() -> Vec<Theme> {
                     SegmentDef { text: " #{time} ".into(), fg: Color(0x19, 0x17, 0x24), bg: Color(0xc4, 0xa7, 0xe7), bold: true },
                 ],
                 bg: Color(0x19, 0x17, 0x24),
+                window_format: None,
+                window_current_format: None,
             },
         },
         Theme {
@@ -550,6 +599,8 @@ pub fn builtin_themes() -> Vec<Theme> {
                     SegmentDef { text: " #{time} ".into(), fg: Color(0xff, 0xff, 0xff), bg: Color(0x33, 0x33, 0x33), bold: false },
                 ],
                 bg: Color(0x18, 0x18, 0x18),
+                window_format: None,
+                window_current_format: None,
             },
         },
         Theme {
@@ -568,6 +619,8 @@ pub fn builtin_themes() -> Vec<Theme> {
                     SegmentDef { text: " #{time} ".into(), fg: Color(0x00, 0x2b, 0x36), bg: Color(0x26, 0x8b, 0xd2), bold: true },
                 ],
                 bg: Color(0x00, 0x2b, 0x36),
+                window_format: None,
+                window_current_format: None,
             },
         },
     ]

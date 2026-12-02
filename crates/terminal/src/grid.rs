@@ -48,6 +48,9 @@ pub struct Grid {
     // Window title (set via OSC)
     pub title: String,
 
+    /// Set when the program rings the bell (BEL); the server takes it.
+    pub bell: bool,
+
     // Pending responses to write back to PTY (e.g. cursor position report)
     pub pending_responses: Vec<Vec<u8>>,
 
@@ -97,6 +100,7 @@ impl Grid {
             alt_cells: vec![Cell::default(); size],
             alt_cursor_x: 0,
             alt_cursor_y: 0,
+            bell: false,
             using_alt_screen: false,
             tab_stops: Self::default_tab_stops(cols),
             title: String::new(),

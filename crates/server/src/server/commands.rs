@@ -271,121 +271,23 @@ fn resolve_session(st: &ServerState, ctx: Ctx, target: Option<&str>) -> Result<S
 }
 
 // ---------------------------------------------------------------------------
-// Formats: #{var}, #{?cond,then,else}, #S #W #I #P #T #H #h #D ##
+// Formats: see crate::format
 // ---------------------------------------------------------------------------
-
-fn format_var(st: &ServerState, ctx: Ctx, name: &str) -> Option<String> {
-    let s = st.sessions.get(&ctx.sid)?;
-    let w = s.windows.get(ctx.win)?;
-    let p = w.panes.get(&ctx.pane);
-    let host = || std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string());
-    Some(match name {
-        "session_name" => s.name.clone(),
-        "session_id" => format!("${}", ctx.sid.0),
-        "session_windows" => s.windows.len().to_string(),
-        "window_index" => (ctx.win + st.config.base_index).to_string(),
-        "window_name" => w.name.clone(),
-        "window_panes" => w.layout.pane_ids().len().to_string(),
-        "window_active" => bool_str(ctx.win == s.active_window),
-        "window_zoomed_flag" => bool_str(w.zoomed_pane.is_some()),
-        "pane_id" => format!("%{}", ctx.pane.0),
-        "pane_index" => (w.layout.pane_ids().iter().position(|id| *id == ctx.pane)? + st.config.pane_base_index).to_string(),
-        "pane_active" => bool_str(w.focused_pane == ctx.pane),
-        "pane_width" => p?.parser.grid.cols.to_string(),
-        "pane_height" => p?.parser.grid.rows.to_string(),
-        "pane_title" => p?.parser.grid.title.clone(),
-        "pane_pid" => p?.child_pid?.to_string(),
-        "pane_current_path" => p?.read_cwd()?,
-        "pane_current_command" => p?.current_command()?,
-        "pane_in_mode" | "pane_dead" => bool_str(false),
-        "host" => host()?,
-        "host_short" => host()?.split('.').next()?.to_string(),
-        _ => return None,
-    })
-}
-
-fn bool_str(b: bool) -> String {
-    if b { "1".into() } else { "0".into() }
-}
 
 /// Expand tmux format strings against `ctx`. Unknown variables expand to
 /// nothing, as in tmux.
 pub(super) fn expand(st: &ServerState, ctx: Ctx, fmt: &str) -> String {
-    let mut out = String::new();
-    let mut chars = fmt.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '#' {
-            out.push(c);
-            continue;
-        }
-        let short = |v: &str| format_var(st, ctx, v).unwrap_or_default();
-        match chars.next() {
-            Some('#') => out.push('#'),
-            Some('S') => out.push_str(&short("session_name")),
-            Some('W') => out.push_str(&short("window_name")),
-            Some('I') => out.push_str(&short("window_index")),
-            Some('P') => out.push_str(&short("pane_index")),
-            Some('D') => out.push_str(&short("pane_id")),
-            Some('T') => out.push_str(&short("pane_title")),
-            Some('H') => out.push_str(&short("host")),
-            Some('h') => out.push_str(&short("host_short")),
-            Some('{') => {
-                // Take the body up to the matching '}'.
-                let mut depth = 1;
-                let mut body = String::new();
-                for ch in chars.by_ref() {
-                    match ch {
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    body.push(ch);
-                }
-                if let Some(cond) = body.strip_prefix('?') {
-                    let parts = split_top_level(cond);
-                    let truthy = {
-                        let v = format_var(st, ctx, parts.first().map(|s| s.as_str()).unwrap_or(""))
-                            .unwrap_or_default();
-                        !v.is_empty() && v != "0"
-                    };
-                    let branch = if truthy { parts.get(1) } else { parts.get(2) };
-                    out.push_str(&expand(st, ctx, branch.map(|s| s.as_str()).unwrap_or("")));
-                } else {
-                    out.push_str(&format_var(st, ctx, &body).unwrap_or_default());
-                }
-            }
-            Some(other) => {
-                out.push('#');
-                out.push(other);
-            }
-            None => out.push('#'),
-        }
-    }
-    out
-}
-
-/// Split on commas not nested inside `#{...}`.
-fn split_top_level(s: &str) -> Vec<String> {
-    let mut parts = vec![String::new()];
-    let mut depth = 0;
-    for c in s.chars() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(String::new());
-                continue;
-            }
-            _ => {}
-        }
-        parts.last_mut().unwrap().push(c);
-    }
-    parts
+    let Some(session) = st.sessions.get(&ctx.sid) else { return fmt.to_string() };
+    let fctx = crate::format::FormatCtx {
+        session,
+        win: ctx.win,
+        pane: ctx.pane,
+        base_index: st.config.base_index,
+        pane_base_index: st.config.pane_base_index,
+        global: &st.config.options,
+        client_prefix: false,
+    };
+    crate::format::expand(&fctx, fmt)
 }
 
 // ---------------------------------------------------------------------------
@@ -411,7 +313,7 @@ fn via_msg(st: &mut ServerState, cs: &mut ClientState, ctx: Ctx, restore: bool, 
             (a.0, a.1 + 1)
         }
     };
-    let mut tmp = ClientState { attached_session: Some(ctx.sid), cols, rows, scroll_offset: 0, peer_pid: None, last_session: None, copy: None, pending_clipboard: None };
+    let mut tmp = ClientState { attached_session: Some(ctx.sid), cols, rows, scroll_offset: 0, peer_pid: None, last_session: None, copy: None, pending_clipboard: None, prefix: false, seen_bell: (None, 0) };
     let reply = handle_message(st, &mut tmp, msg);
 
     if restore
@@ -509,6 +411,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             st.buffers.set(name.as_deref(), &data, false);
             return Ok(());
         }
+        Command::SetOption { global: true, .. } => return set_option(st, None, &cmd),
         _ => {}
     }
 
@@ -516,6 +419,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
     let shell = st.config.default_shell.clone();
 
     match cmd {
+        Command::SetOption { .. } => set_option(st, Some(ctx), &cmd)?,
         Command::SplitWindow { horizontal, detached, cwd, command, target } => {
             let t = resolve_pane(st, ctx, target.as_deref())?;
             let cwd = match cwd {
@@ -570,6 +474,8 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 zoomed_pane: None,
                 popup: None,
                 current_preset: None,
+                options: Default::default(),
+                alerts: Default::default(),
             });
             if !detached {
                 s.active_window = s.windows.len() - 1;
@@ -706,6 +612,15 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 }
             }
             p.write_input(&data).map_err(|e| e.to_string())?;
+            // Like tmux, send-keys honours synchronize-panes.
+            let global = &st.config.options;
+            if let Some(w) = st.sessions.get_mut(&t.sid).and_then(|s| s.windows.get_mut(t.win)) {
+                for id in w.input_targets(t.pane, global).into_iter().skip(1) {
+                    if let Some(p) = w.panes.get_mut(&id) {
+                        let _ = p.write_input(&data);
+                    }
+                }
+            }
         }
         Command::SendPrefix { target } => {
             let t = resolve_pane(st, ctx, target.as_deref())?;
@@ -720,17 +635,27 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             // sends) unless -r, and -p brackets the paste when the program
             // asked for bracketed paste.
             let text = if raw { text } else { text.replace("\r\n", "\r").replace('\n', "\r") };
-            let p = pane_mut(st, t)?;
-            let mut data = Vec::with_capacity(text.len() + 12);
-            let bracket = bracketed && p.parser.grid.bracketed_paste;
-            if bracket {
-                data.extend_from_slice(b"\x1b[200~");
+            pane(st, t)?;
+            let global = &st.config.options;
+            let w = st.sessions.get_mut(&t.sid).and_then(|s| s.windows.get_mut(t.win)).ok_or("window gone")?;
+            // With synchronize-panes the paste reaches every pane, each
+            // bracketed only if its own program asked for that.
+            for id in w.input_targets(t.pane, global) {
+                let Some(p) = w.panes.get_mut(&id) else { continue };
+                let mut data = Vec::with_capacity(text.len() + 12);
+                let bracket = bracketed && p.parser.grid.bracketed_paste;
+                if bracket {
+                    data.extend_from_slice(b"\x1b[200~");
+                }
+                data.extend_from_slice(text.as_bytes());
+                if bracket {
+                    data.extend_from_slice(b"\x1b[201~");
+                }
+                let r = p.write_input(&data).map_err(|e| e.to_string());
+                if id == t.pane {
+                    r?;
+                }
             }
-            data.extend_from_slice(text.as_bytes());
-            if bracket {
-                data.extend_from_slice(b"\x1b[201~");
-            }
-            p.write_input(&data).map_err(|e| e.to_string())?;
             if delete {
                 st.buffers.delete(name.as_deref());
             }
@@ -851,6 +776,8 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 zoomed_pane: None,
                 popup: None,
                 current_preset: None,
+                options: Default::default(),
+                alerts: Default::default(),
             });
             let new_win = s.windows.len() - 1;
             if !detached {
@@ -1061,6 +988,46 @@ pub(super) fn copy_command(st: &mut ServerState, cs: &mut ClientState, cmd: &str
 }
 
 /// Attach the client to another session, sized to the client's terminal.
+/// `set-option` / `set-window-option` for the options in
+/// `vtx_core::options`: on the target window or session, or globally with
+/// `-g` (`ctx` is None then).
+fn set_option(st: &mut ServerState, ctx: Option<Ctx>, cmd: &Command) -> Result<(), String> {
+    let Command::SetOption { name, value, unset, quiet, target, .. } = cmd else { unreachable!() };
+    let Some(def) = vtx_core::options::find(name) else {
+        return if *quiet { Ok(()) } else { Err(format!("unknown option: {name}")) };
+    };
+    let target = match ctx {
+        Some(ctx) => Some(resolve_window(st, ctx, target.as_deref())?),
+        None => None,
+    };
+    let global = &mut st.config.options;
+    let local = match target {
+        None => None,
+        Some(t) => {
+            let s = st.sessions.get_mut(&t.sid).ok_or("session gone")?;
+            Some(match def.scope {
+                vtx_core::options::Scope::Window => &mut s.windows.get_mut(t.win).ok_or("window gone")?.options,
+                vtx_core::options::Scope::Session => &mut s.options,
+            })
+        }
+    };
+    match local {
+        None if *unset => global.unset(name),
+        None => {
+            let current = vtx_core::options::lookup(&[global], name).expect("known option");
+            let v = def.parse(value.as_deref(), &current)?;
+            global.set(name, v);
+        }
+        Some(o) if *unset => o.unset(name),
+        Some(o) => {
+            let current = vtx_core::options::lookup(&[o, global], name).expect("known option");
+            let v = def.parse(value.as_deref(), &current)?;
+            o.set(name, v);
+        }
+    }
+    Ok(())
+}
+
 fn switch_to(st: &mut ServerState, cs: &mut ClientState, sid: SessionId) {
     if cs.attached_session == Some(sid) {
         return;
@@ -1151,6 +1118,8 @@ mod tests {
             zoomed_pane: None,
             popup: None,
             current_preset: None,
+            options: Default::default(),
+            alerts: Default::default(),
             auto_name: false,
         });
         s.windows[0].name = "code".into();
@@ -1158,7 +1127,7 @@ mod tests {
         s.windows[0].focused_pane = PaneId(1);
         st.sessions.insert(SessionId(0), s);
         st.next_session_id = 1;
-        let cs = ClientState { attached_session: Some(SessionId(0)), cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None, copy: None, pending_clipboard: None };
+        let cs = ClientState { attached_session: Some(SessionId(0)), cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None, copy: None, pending_clipboard: None, prefix: false, seen_bell: (None, 0) };
         (st, cs)
     }
 
@@ -1247,6 +1216,155 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "keys never echoed");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// Text on a pane's screen.
+    fn screen(st: &ServerState, win: usize, pane: u32) -> String {
+        let grid = &st.sessions[&SessionId(0)].windows[win].panes[&PaneId(pane)].parser.grid;
+        grid.content_cells().iter().flatten().map(|c| c.c).collect()
+    }
+
+    /// Drain until `done` holds (or fail after two seconds).
+    fn drain_until(st: &mut ServerState, what: &str, done: impl Fn(&ServerState) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            super::super::drain_all_sessions(st);
+            if done(st) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn set_window_option_and_sync_targets_skip_dead_panes() {
+        let (mut st, mut cs) = setup();
+        st.config.options = Default::default();
+        let targets = |st: &ServerState| {
+            st.sessions[&SessionId(0)].windows[0].input_targets(PaneId(1), &st.config.options)
+        };
+        assert_eq!(targets(&st), vec![PaneId(1)]);
+        // No value toggles a flag, on the current window only.
+        ok(&mut st, &mut cs, "setw synchronize-panes");
+        assert_eq!(targets(&st), vec![PaneId(1), PaneId(2)]);
+        assert!(!st.sessions[&SessionId(0)].windows[1].flag(&st.config.options, "synchronize-panes"));
+        assert_eq!(ok(&mut st, &mut cs, "display -p '#{pane_synchronized}#{?synchronize-panes,on,off}'"), vec!["1on"]);
+        // A dead pane is skipped.
+        st.sessions.get_mut(&SessionId(0)).unwrap().windows[0].panes.get_mut(&PaneId(2)).unwrap().dead = true;
+        assert_eq!(targets(&st), vec![PaneId(1)]);
+        st.sessions.get_mut(&SessionId(0)).unwrap().windows[0].panes.get_mut(&PaneId(2)).unwrap().dead = false;
+        ok(&mut st, &mut cs, "set -w synchronize-panes off");
+        assert_eq!(targets(&st), vec![PaneId(1)]);
+        // -g sets the global default; a window's own value wins over it.
+        ok(&mut st, &mut cs, "setw -g synchronize-panes on");
+        assert_eq!(targets(&st), vec![PaneId(1)]);
+        ok(&mut st, &mut cs, "setw -u synchronize-panes");
+        assert_eq!(targets(&st), vec![PaneId(1), PaneId(2)]);
+        // Session options and errors.
+        ok(&mut st, &mut cs, "set visual-bell on");
+        assert!(vtx_core::options::flag(&[&st.sessions[&SessionId(0)].options], "visual-bell"));
+        assert!(err(&mut st, &mut cs, "setw frobnicate on").contains("unknown option"));
+        ok(&mut st, &mut cs, "set -q frobnicate on");
+        assert!(err(&mut st, &mut cs, "setw monitor-silence soon").contains("bad number"));
+        assert!(err(&mut st, &mut cs, "setw monitor-silence").contains("missing value"));
+    }
+
+    #[test]
+    fn synchronized_input_and_paste_reach_every_pane() {
+        let (mut st, mut cs) = setup();
+        st.config.options = Default::default();
+        ok(&mut st, &mut cs, "setw synchronize-panes on");
+        super::super::handle_message(&mut st, &mut cs, ClientMsg::Input { data: b"typed here\r".to_vec() });
+        ok(&mut st, &mut cs, "set-buffer 'pasted too' ; paste-buffer");
+        drain_until(&mut st, "both panes to echo", |st| {
+            [1, 2].iter().all(|p| screen(st, 0, *p).contains("typed here") && screen(st, 0, *p).contains("pasted too"))
+        });
+        assert!(!screen(&st, 1, 3).contains("typed here"), "other windows aren't synchronized");
+    }
+
+    #[test]
+    fn alerts_flag_inactive_windows_and_clear_on_select() {
+        let (mut st, mut cs) = setup();
+        st.config.options = Default::default();
+        let alerts = |st: &ServerState, w: usize| st.sessions[&SessionId(0)].windows[w].alerts.clone();
+        let status = |st: &ServerState| {
+            let bar = super::super::build_status_bar(&st.sessions[&SessionId(0)], &st.config, false);
+            bar.left.iter().map(|s| s.text.as_str()).collect::<String>()
+        };
+
+        // Activity is off by default, the bell is on.
+        ok(&mut st, &mut cs, "send-keys -t %3 quiet Enter");
+        drain_until(&mut st, "echo", |st| screen(st, 1, 3).contains("quiet"));
+        assert!(!alerts(&st, 1).activity);
+
+        ok(&mut st, &mut cs, "setw -t 1 monitor-activity on");
+        ok(&mut st, &mut cs, "send-keys -t %3 busy Enter");
+        drain_until(&mut st, "activity flag", |st| alerts(st, 1).activity);
+        // Output in the active window never flags it.
+        ok(&mut st, &mut cs, "setw monitor-activity on ; send-keys -t %1 here Enter");
+        drain_until(&mut st, "echo", |st| screen(st, 0, 1).contains("here"));
+        assert!(!alerts(&st, 0).activity);
+
+        // `cat` writes the BEL back: a bell in the background window.
+        let rung = st.sessions[&SessionId(0)].bell_seq;
+        ok(&mut st, &mut cs, "send-keys -t %3 C-g Enter");
+        drain_until(&mut st, "bell flag", |st| alerts(st, 1).bell);
+        assert_ne!(st.sessions[&SessionId(0)].bell_seq, rung, "the bell is passed on to clients");
+        assert!(status(&st).contains(" 1:logs#! "), "{}", status(&st));
+        assert_eq!(ok(&mut st, &mut cs, "display -p -t :1 '#F #{window_bell_flag}#{window_activity_flag}'"), vec!["#! 11"]);
+
+        // Selecting the window clears its flags.
+        ok(&mut st, &mut cs, "select-window -t 1");
+        assert!(!alerts(&st, 1).activity && !alerts(&st, 1).bell);
+        assert!(status(&st).contains(" 1:logs* "), "{}", status(&st));
+        assert!(status(&st).contains(" 0:code- "), "{}", status(&st));
+    }
+
+    #[test]
+    fn silence_and_visual_bell() {
+        let (mut st, mut cs) = setup();
+        st.config.options = Default::default();
+        ok(&mut st, &mut cs, "setw -t 1 monitor-silence 5 ; set visual-bell on");
+        let s = st.sessions.get_mut(&SessionId(0)).unwrap();
+        s.windows[1].alerts.last_output = std::time::Instant::now() - std::time::Duration::from_secs(6);
+        super::super::drain_all_sessions(&mut st);
+        assert!(st.sessions[&SessionId(0)].windows[1].alerts.silence);
+        assert_eq!(ok(&mut st, &mut cs, "display -p -t :1 '#{window_silence_flag}#F'"), vec!["1~"]);
+
+        // With visual-bell a bell shows a message instead of ringing.
+        let rung = st.sessions[&SessionId(0)].bell_seq;
+        ok(&mut st, &mut cs, "send-keys -t %3 C-g Enter");
+        drain_until(&mut st, "bell message", |st| {
+            st.sessions[&SessionId(0)].message.as_ref().is_some_and(|(m, _)| m == "Bell in window 1")
+        });
+        assert_eq!(st.sessions[&SessionId(0)].bell_seq, rung);
+    }
+
+    #[test]
+    fn status_bar_takes_tmux_formats() {
+        let (mut st, mut cs) = setup();
+        st.config.options = Default::default();
+        let seg = |text: &str| vtx_core::lua_config::SegmentDef {
+            text: text.into(),
+            fg: vtx_core::lua_config::Color(1, 1, 1),
+            bg: vtx_core::lua_config::Color(2, 2, 2),
+            bold: false,
+        };
+        st.config.status_bar.left = vec![
+            seg("[#S] #{?client_prefix,PFX,---} #[fg=red]#{session}"),
+            seg("#{windows}"),
+        ];
+        st.config.status_bar.window_format = Some("<#I:#W#F>".into());
+        st.config.status_bar.window_current_format = Some("#[bold](#I:#W#F)".into());
+        ok(&mut st, &mut cs, "setw synchronize-panes on");
+        let bar = |st: &ServerState, prefix: bool| super::super::build_status_bar(&st.sessions[&SessionId(0)], &st.config, prefix);
+        let b = bar(&st, false);
+        let text: Vec<&str> = b.left.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, vec!["[main] --- ", "main", "(0:code*)", "<1:logs>", " + ", " [SYNC] "]);
+        assert_eq!(b.left[1].fg, (0xcd, 0, 0), "#[fg=red] styles the rest of the segment");
+        assert!(b.left[2].bold && b.left[2].click.as_deref() == Some("select-window-0"));
+        assert!(bar(&st, true).left[0].text.contains("PFX"));
     }
 
     #[test]
@@ -1373,7 +1491,7 @@ mod tests {
         assert_eq!(cs.attached_session, Some(SessionId(0)));
         assert_eq!(st.sessions[&SessionId(0)].active_window, 1);
         assert_eq!(err(&mut st, &mut cs, "new-session -s second"), "duplicate session: second");
-        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None, copy: None, pending_clipboard: None };
+        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: None, last_session: None, copy: None, pending_clipboard: None, prefix: false, seen_bell: (None, 0) };
         assert!(err(&mut st, &mut cli, "switch-client -n").contains("attached client"));
     }
 
@@ -1382,7 +1500,7 @@ mod tests {
         let (mut st, _) = setup();
         // Pretend the CLI was launched from inside %3's process tree.
         let pid = st.sessions[&SessionId(0)].windows[1].panes[&PaneId(3)].child_pid.unwrap();
-        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: Some(pid), last_session: None, copy: None, pending_clipboard: None };
+        let mut cli = ClientState { attached_session: None, cols: 80, rows: 24, scroll_offset: 0, peer_pid: Some(pid), last_session: None, copy: None, pending_clipboard: None, prefix: false, seen_bell: (None, 0) };
         assert_eq!(ok(&mut st, &mut cli, "display-message '#{pane_id}'"), vec!["%3"]);
     }
 }

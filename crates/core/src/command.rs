@@ -239,6 +239,9 @@ pub enum Command {
     SwapWindow { source: Option<String>, target: Option<String> },
     NewSession { name: Option<String>, detached: bool, window_name: Option<String>, cwd: Option<String>, command: Option<String> },
     SwitchClient { target: Option<String>, next: bool, previous: bool, last: bool },
+    /// `set-option` / `set-window-option`. With no `value`, a flag option
+    /// toggles. `window` is `-w` (or the `setw` spelling).
+    SetOption { name: String, value: Option<String>, global: bool, unset: bool, window: bool, quiet: bool, target: Option<String> },
     // vtx extensions
     Widget { kind: String },
     SetTheme { name: String },
@@ -314,6 +317,8 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("send-keys", &["send"], "[-lX] [-t target-pane] key ..."),
     ("send-prefix", &[], "[-t target-pane]"),
     ("set-buffer", &["setb"], "[-a] [-b buffer-name] [-n new-name] data"),
+    ("set-option", &["set"], "[-gquw] [-t target] option [value]"),
+    ("set-window-option", &["setw"], "[-gqu] [-t target-window] option [value]"),
     ("set-theme", &[], "name"),
     ("show-buffer", &["showb"], "[-b buffer-name]"),
     ("show-settings", &[], ""),
@@ -490,6 +495,15 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
         "choose-tree" => {
             let a = p("sGNrwZ", "fFKO")?;
             Command::ChooseTree { windows_expanded: a.has('w') }
+        }
+        "set-option" | "set-window-option" => {
+            // -s/-p/-o/-F/-a are accepted for tmux.conf compatibility.
+            let a = p("gquwsopFa", "t")?;
+            let (global, unset, quiet, target) = (a.has('g'), a.has('u'), a.has('q'), a.value('t'));
+            let window = cmd == "set-window-option" || a.has('w');
+            let mut pos = a.positional.into_iter();
+            let name = pos.next().ok_or_else(|| format!("{cmd}: missing option"))?;
+            Command::SetOption { name, value: pos.next(), global, unset, window, quiet, target }
         }
         "widget" => Command::Widget { kind: need(&p("", "")?, "widget kind")? },
         "set-theme" => Command::SetTheme { name: need(&p("", "")?, "theme name")? },
@@ -668,11 +682,24 @@ mod tests {
     fn every_listed_command_parses() {
         for (name, _, _) in COMMANDS {
             let line = match *name {
-                "rename-window" | "rename-session" | "run-shell" | "widget" | "set-theme" | "swap-pane" | "save-buffer" | "load-buffer" => continue,
+                "rename-window" | "rename-session" | "run-shell" | "widget" | "set-option" | "set-window-option" | "set-theme" | "swap-pane" | "save-buffer" | "load-buffer" => continue,
                 n => n.to_string(),
             };
             parse(&line).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
+    }
+
+    #[test]
+    fn parse_set_option() {
+        assert_eq!(
+            parse("setw synchronize-panes").unwrap()[0],
+            Command::SetOption { name: "synchronize-panes".into(), value: None, global: false, unset: false, window: true, quiet: false, target: None }
+        );
+        assert_eq!(
+            parse("set -wg -t 2 monitor-silence 10").unwrap()[0],
+            Command::SetOption { name: "monitor-silence".into(), value: Some("10".into()), global: true, unset: false, window: true, quiet: false, target: Some("2".into()) }
+        );
+        assert!(parse("set-option").is_err());
     }
 
     #[test]

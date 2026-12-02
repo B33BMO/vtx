@@ -42,7 +42,7 @@ impl Perform for Grid {
             b'\n' | 0x0b | 0x0c => self.newline(),
             0x08 => self.cursor_x = self.cursor_x.saturating_sub(1),
             b'\t' => self.advance_to_tab_stop(),
-            0x07 => { /* bell */ }
+            0x07 => self.bell = true,
             _ => trace!("unhandled execute byte: {byte:#x}"),
         }
     }
@@ -384,6 +384,22 @@ impl Grid {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bell_tests {
+    use super::*;
+
+    #[test]
+    fn bel_sets_the_bell_flag_but_an_osc_terminator_does_not() {
+        let mut p = VtParser::new(20, 5);
+        p.process(b"\x1b]2;title\x07");
+        assert_eq!(p.grid.title, "title");
+        assert!(!p.grid.bell, "BEL ending an OSC is not a bell");
+        p.process(b"hi\x07");
+        assert!(std::mem::take(&mut p.grid.bell));
+        assert!(!p.grid.bell);
     }
 }
 

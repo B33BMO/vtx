@@ -396,8 +396,14 @@ impl VtxClient {
                 // Server messages (from dedicated reader task)
                 result = server_msg_rx.recv() => {
                     match result {
-                        Some(ServerMsg::Render { panes, focused, borders, status, total_rows, copy_mode: in_copy, clipboard }) => {
+                        Some(ServerMsg::Render { panes, focused, borders, status, total_rows, copy_mode: in_copy, clipboard, bell }) => {
                             copy_mode = in_copy;
+                            if bell {
+                                // A pane rang the bell: ring the outer terminal.
+                                let mut out = std::io::stdout();
+                                let _ = std::io::Write::write_all(&mut out, b"\x07");
+                                let _ = std::io::Write::flush(&mut out);
+                            }
                             if let Some(text) = clipboard {
                                 copy_to_clipboard(&text);
                             }
@@ -1258,10 +1264,15 @@ impl VtxClient {
                                 send_msg(&mut writer, &ClientMsg::ScrollBack { offset: 0 }).await?;
                             }
 
+                            let was_prefix = prefix_active;
                             let action = match prompt_action.take() {
                                 Some(a) => a,
                                 None => process_key(key_event, &mut prefix_active, &key_config),
                             };
+                            // Tell the server, for `client_prefix` in status formats.
+                            if prefix_active != was_prefix {
+                                send_msg(&mut writer, &ClientMsg::SetPrefix { active: prefix_active }).await?;
+                            }
                             match action {
                                 InputAction::Send(msg) => {
                                     send_msg(&mut writer, &msg).await?;
@@ -1665,6 +1676,9 @@ fn handle_prefix_key(key: KeyEvent, cfg: &KeyConfig) -> InputAction {
         KeyCode::Char('D') | KeyCode::Char('d') => InputAction::Detach,
         KeyCode::Char('R') | KeyCode::Char('r') => InputAction::SourceConfig,
         KeyCode::Char('S') => InputAction::OpenSettings,
+        KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) && cfg.prefix_key != 's' => {
+            command_action("set-window-option synchronize-panes")
+        }
         KeyCode::Char('s') => command_action("choose-tree -s"),
         KeyCode::Char('w') => command_action("choose-tree -w"),
         KeyCode::Char('!') => command_action("break-pane"),

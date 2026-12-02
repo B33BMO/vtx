@@ -35,8 +35,8 @@ If you're comfortable with tmux, you'll feel at home. If you've been frustrated 
 | Category | Features |
 |----------|----------|
 | **Pane Management** | Horizontal/vertical splits, resize by keyboard or mouse-drag dividers, swap panes, zoom (fullscreen toggle), kill & respawn |
-| **Windows & Sessions** | Multiple windows (tabs) per session, named sessions, detach/reattach, clickable tab bar |
-| **Status Bar** | Fully composable Lua-driven segments with per-segment fg/bg/bold, powerline separators, template variables (git, cpu, mem, time, cwd), clickable regions |
+| **Windows & Sessions** | Multiple windows (tabs) per session, named sessions, detach/reattach, clickable tab bar, synchronize-panes, activity/bell/silence alerts |
+| **Status Bar** | Fully composable Lua-driven segments with per-segment fg/bg/bold, powerline separators, template variables (git, cpu, mem, time, cwd), tmux formats and `#[...]` styles, clickable regions |
 | **Configuration** | Lua config (`~/.config/vtx/config.lua`), hot-reload (prefix+R or `vtx source`), tmux.conf import, 8 built-in themes |
 | **Rendering** | Double-buffered diff-only TTY renderer, optional GPU renderer (wgpu + winit), truecolor, unicode |
 | **Copy & Search** | Vim-style copy mode over the full history: word motions, char/line/rectangle selection, `/` `?` `n` `N` search, wrapped lines rejoined, copies to paste buffers and the system clipboard |
@@ -205,6 +205,7 @@ When you run `vtx <command>` from inside a pane, vtx works out which pane you ty
 | `source-file` (`source`) | `[path]` (Lua config) |
 | `command-prompt` | `-p prompt`, `-I initial`, `[template]` (`%%` is replaced by what you type) |
 | `set-buffer` (`setb`) | `-b name`, `-a` append, `-n new-name`, `data` |
+| `set-option` (`set`) / `set-window-option` (`setw`) | `-g` global, `-u` unset, `-w` window, `-q` quiet, `-t target`, `option [value]` (see [Options](#options)) |
 | `paste-buffer` (`pasteb`) | `-b name`, `-t pane`, `-d` delete after, `-p` bracketed, `-r` keep LF |
 | `list-buffers` (`lsb`) / `show-buffer` (`showb`) / `delete-buffer` (`deleteb`) | `-b name` |
 | `save-buffer` (`saveb`) / `load-buffer` (`loadb`) | `-b name`, `path` (`-a` appends on save) |
@@ -220,7 +221,34 @@ When you run `vtx <command>` from inside a pane, vtx works out which pane you ty
 
 **Targets** (`-t`) use tmux syntax: `%3` (pane id), `2` (window index or, for panes, pane index), `name` (window or session name), `session:window.pane`, and `+` / `-` / `!` for next / previous / last.
 
-**Formats** expand in `display-message`, `-c`, `rename-*` and `run-shell`: `#{session_name}`, `#{window_index}`, `#{window_name}`, `#{pane_id}`, `#{pane_index}`, `#{pane_current_path}`, `#{pane_current_command}`, `#{pane_width}`, `#{pane_height}`, `#{pane_title}`, `#{host}`, conditionals like `#{?window_zoomed_flag,[Z],}`, and the short forms `#S #W #I #P #D #T #H #h ##`.
+**Formats** expand in `display-message`, `-c`, `rename-*`, `run-shell` and the [status bar](#tmux-formats-in-the-status-bar):
+
+- Variables: `#{session_name}`, `#{session_id}`, `#{session_windows}`, `#{session_alerts}`, `#{window_index}`, `#{window_name}`, `#{window_panes}`, `#{window_active}`, `#{window_flags}`, `#{window_activity_flag}`, `#{window_bell_flag}`, `#{window_silence_flag}`, `#{window_last_flag}`, `#{window_zoomed_flag}`, `#{pane_id}`, `#{pane_index}`, `#{pane_active}`, `#{pane_synchronized}`, `#{pane_current_path}`, `#{pane_current_command}`, `#{pane_width}`, `#{pane_height}`, `#{pane_title}`, `#{pane_pid}`, `#{pane_dead}`, `#{client_prefix}`, `#{host}`, `#{host_short}`, and any [option](#options) by name (`#{synchronize-panes}`).
+- Short forms: `#S #W #I #F #P #D #T #H #h ##`, and `#,` for a literal comma inside a conditional.
+- Conditionals: `#{?window_zoomed_flag,[Z],}`; the condition can be a format itself: `#{?#{==:#S,main},home,away}`.
+- Comparisons and logic: `#{==:a,b}`, `#{!=:a,b}`, `#{<:a,b}`, `#{>:a,b}`, `#{<=:a,b}`, `#{>=:a,b}` (numeric when both sides are numbers), `#{||:a,b}`, `#{&&:a,b}`. They expand to `1` or `0`.
+- Truncation: `#{=10:pane_title}` keeps the first 10 characters, `#{=-10:...}` the last 10.
+
+### Options
+
+Options are set with `set-option` / `set-window-option` (`set` / `setw`), from the prompt, a binding, a shell or tmux.conf. A window option applies to the target window (default: the current one); `-g` sets the global default that windows without their own value use; `-u` removes a value so the global one applies again. A flag option given no value toggles. `vtx.set_option(name, value)` in `config.lua` sets a global value.
+
+| Option | Scope | Default | Meaning |
+|---|---|---|---|
+| `synchronize-panes` | window | `off` | Input typed into the active pane also goes to every other live pane in the window, including pastes (`paste-buffer`, bracketed paste from your terminal) and `send-keys`. The status bar shows `[SYNC]`. Toggle with `prefix Ctrl-s`. |
+| `monitor-activity` | window | `off` | Flag the window with `#` when it produces output while it isn't the current window. |
+| `monitor-bell` | window | `on` | Flag the window with `!` when a program in it rings the bell (BEL) while it isn't the current window, and pass the bell on to your terminal. |
+| `monitor-silence` | window | `0` | Seconds of no output after which the window is flagged with `~` (`0` is off). |
+| `visual-bell` | session | `off` | Show `Bell in window N` in the status line instead of ringing your terminal. |
+
+```bash
+vtx setw synchronize-panes          # toggle for the current window
+vtx setw -t 2 monitor-activity on   # watch window 2 for output
+vtx setw -g monitor-silence 30      # flag any window quiet for 30s
+vtx set visual-bell on
+```
+
+Alerts behave like tmux's: they're only raised on windows you aren't looking at, flagged windows stand out in the status bar (bell red, activity amber, silence purple), and selecting a window clears its flags. A bell in any window (with `monitor-bell` on) is passed through to your terminal as BEL, so your terminal's own bell or urgency hint fires.
 
 **Window names** follow the program running in the window's focused pane (`vim`, `htop`, `ssh`), like tmux's automatic-rename. Renaming a window (`prefix ,`, `rename-window`, `new-window -n`) fixes its name; renaming it to an empty name turns automatic naming back on.
 
@@ -251,6 +279,7 @@ The default prefix key is **Ctrl-a** (like GNU screen). Press the prefix, releas
 | `o` | Next pane |
 | `{` / `}` | Swap pane up / down |
 | `S` | Settings (theme picker) |
+| `Ctrl-s` | Toggle `synchronize-panes` for the window |
 | `]` | Paste the newest buffer |
 | `=` | Choose a buffer to paste |
 | `#` | List buffers |
@@ -403,6 +432,9 @@ vtx.bind("prefix", "r", "source-config")
 | `vtx.status_right` | table | Tokyo Night theme | Right status bar segments |
 | `vtx.base_index` | number | `0` | Number of the first window (tmux `base-index`) |
 | `vtx.pane_base_index` | number | `0` | Number of the first pane (tmux `pane-base-index`) |
+| `vtx.window_status_format` | string | none | tmux format for each window tab in `#{windows}` |
+| `vtx.window_status_current_format` | string | none | tmux format for the current window's tab |
+| `vtx.set_option(name, value)` | function | | Global value for an [option](#options), e.g. `vtx.set_option("monitor-activity", true)` |
 
 ### Available Binding Actions
 
@@ -463,7 +495,7 @@ vtx.status_bg = "#1a1b26"
 
 `source-file` (and `vtx source --file`) also reads any non-`.lua` file as a tmux config.
 
-Imported: `prefix`, `default-shell`, `history-limit`, `base-index`, `pane-base-index`, and every `bind` / `unbind` (`-n`, `-r`, `-T root`/`prefix`, `\;` chains, `\` line continuations). A binding keeps its tmux command line, so anything in the [command list](#commands) works as-is. Lines vtx can't use yet (other options, `-T copy-mode-vi` tables, `run`) are skipped and logged by the server.
+Imported: `prefix`, `default-shell`, `history-limit`, `base-index`, `pane-base-index`, `status-left`, `status-right`, `window-status-format`, `window-status-current-format` (`-a` appends), the [options](#options) (`synchronize-panes`, `monitor-activity`, `monitor-bell`, `monitor-silence`, `visual-bell`), and every `bind` / `unbind` (`-n`, `-r`, `-T root`/`prefix`, `\;` chains, `\` line continuations). A binding keeps its tmux command line, so anything in the [command list](#commands) works as-is. Lines vtx can't use yet (other options, `-T copy-mode-vi` tables, `run`) are skipped and logged by the server.
 
 Key matching follows tmux: `bind R` and `bind r` are different keys, and `M-H`, `M-S-h` and `vtx.bind("alt", "H", ...)` all mean Alt+Shift+h. When two bindings use the same key, the later one wins.
 
@@ -480,7 +512,7 @@ Variables are written as `#{name}` inside segment text and resolved live on ever
 | Variable | Description | Example Output |
 |----------|-------------|----------------|
 | `#{session}` | Current session name | `work` |
-| `#{windows}` | Clickable window tab list (active marked with `*`) | `0:zsh* \| 1:vim \| 2:htop` |
+| `#{windows}` | Clickable window tab list with tmux window flags | `0:zsh* \| 1:vim#- \| 2:htop!` |
 | `#{git}` | Git branch, dirty flag, ahead/behind counts | ` main*↑2` |
 | `#{cpu}` | CPU usage percentage | `cpu 23%` |
 | `#{mem}` | Memory used / total | `3.2G/16G` |
@@ -490,7 +522,27 @@ Variables are written as `#{name}` inside segment text and resolved live on ever
 
 - `#{git}` is automatically hidden when the focused pane isn't inside a git repository.
 - `#{windows}` is special: when used as the sole content of a segment (`" #{windows} "`), it expands into individual clickable tab segments per window. The active window is highlighted; inactive windows are dimmed. Clicking a tab switches to that window.
-- A clickable **[+]** button is automatically appended after the left segments for creating new windows.
+- Each tab shows tmux's window flags: `*` current, `-` last, `#` activity, `!` bell, `~` silence, `Z` zoomed. Windows with an alert are highlighted (see [Options](#options)).
+- A clickable **[+]** button is automatically appended after the left segments for creating new windows. `[Z]`, `[POPUP]` and `[SYNC]` markers follow it when the current window is zoomed, has a popup open, or has synchronize-panes on.
+
+### tmux Formats in the Status Bar
+
+Segment text also takes everything in [Formats](#commands) (`#S`, `#I`, `#{?client_prefix,...}`, `#{==:a,b}`, ...), tmux style directives, and strftime time codes, so a tmux status line works unchanged:
+
+```lua
+vtx.status_right = {
+  { text = " #{?client_prefix,#[bg=#f7768e]PREFIX ,}#{?pane_synchronized,SYNC ,}%H:%M #h ", fg = "#c0caf5", bg = "#414868" },
+}
+vtx.window_status_format = " #I:#W#F "
+vtx.window_status_current_format = " #[bold]#I:#W#F "
+```
+
+- **Styles**: `#[fg=red,bg=colour235,bold]` changes the colours for the rest of the segment; `#[default]` goes back to the segment's own. Colours can be names (`red`, `brightblue`), `colourN`/`colorN` (0-255) or `#rrggbb`; attributes `bold`/`nobold`, `reverse`, `none`.
+- **Time**: `%H:%M`, `%d %b` etc. are expanded by strftime (write `%%` for a literal `%`).
+- **Window tabs**: with `window_status_format` / `window_status_current_format` set (tmux's `window-status-format` / `window-status-current-format`), each tab in `#{windows}` is that format expanded for its window; tabs stay clickable.
+- `#{client_prefix}` is `1` while your prefix key is pressed.
+
+From tmux.conf, `status-left` and `status-right` each become one segment in the bar's own colours, with their `#[...]` styles applied.
 
 ### System Stats
 

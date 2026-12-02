@@ -34,6 +34,10 @@ struct ClientState {
     copy: Option<crate::copy_mode::CopyMode>,
     /// Text copied since the last frame, to send for the client's clipboard.
     pending_clipboard: Option<String>,
+    /// The client's prefix key is active (for the `client_prefix` format).
+    prefix: bool,
+    /// The session and `bell_seq` this client has passed bells on for.
+    seen_bell: (Option<SessionId>, u64),
 }
 
 /// Shared server state behind a mutex.
@@ -208,6 +212,8 @@ async fn handle_client(
         last_session: None,
         copy: None,
         pending_clipboard: None,
+        prefix: false,
+        seen_bell: (None, 0),
     };
 
     // Re-render this client whenever any session drains output.
@@ -430,9 +436,8 @@ fn handle_message(
                     } else {
                         win.focused_pane
                     };
-                    if let Some(pane) = win.panes.get_mut(&target) {
-                        let _ = pane.write_input(&data);
-                    }
+                    // With synchronize-panes, every pane in the window gets it.
+                    win.write_input(target, &data, &st.config.options);
                     return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
@@ -589,6 +594,13 @@ fn handle_message(
                 })
                 .collect();
             ServerMsg::Tree { sessions, attached: cs.attached_session, base_index: st.config.base_index }
+        }
+        ClientMsg::SetPrefix { active } => {
+            cs.prefix = active;
+            match cs.attached_session.and_then(|sid| st.sessions.get(&sid)) {
+                Some(session) => build_render_msg_scrolled(session, cs.cols, cs.rows, cs.scroll_offset, &st.config, None),
+                None => ServerMsg::Error { msg: "No session attached".into() },
+            }
         }
         ClientMsg::PaneInput { pane, data } => {
             let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get_mut(&sid)) else {
@@ -974,6 +986,8 @@ fn handle_message(
                                 zoomed_pane: None,
                                 popup: None,
                                 current_preset: None,
+                                options: Default::default(),
+                                alerts: Default::default(),
                             };
                             session.windows.push(window);
                             session.active_window = session.windows.len() - 1;
@@ -1245,7 +1259,11 @@ fn handle_message(
             if let Some(theme) = vtx_core::lua_config::find_theme(&name) {
                 st.config.status_bg = theme.status_bg.as_tuple();
                 st.config.status_fg = theme.status_fg.as_tuple();
+                // Themes are colours: keep the user's window formats.
+                let (wf, wcf) = (st.config.status_bar.window_format.take(), st.config.status_bar.window_current_format.take());
                 st.config.status_bar = theme.bar;
+                st.config.status_bar.window_format = wf;
+                st.config.status_bar.window_current_format = wcf;
                 st.active_theme = theme.name.to_string();
                 info!("Switched theme to '{}'", theme.name);
                 ServerMsg::ConfigReloaded
@@ -1328,6 +1346,8 @@ fn process_plugin_actions(
                                 zoomed_pane: None,
                                 popup: None,
                                 current_preset: None,
+                                options: Default::default(),
+                                alerts: Default::default(),
                             };
                             session.windows.push(window);
                             session.active_window = session.windows.len() - 1;
@@ -1593,6 +1613,8 @@ fn restore_session_from_disk(
             zoomed_pane: None,
             popup: None,
             current_preset: None,
+            options: Default::default(),
+            alerts: Default::default(),
         };
         session.windows.push(win);
     }
@@ -1677,7 +1699,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
             })
             .unwrap_or_default();
 
-        let status = build_status_bar(session, cfg, Some("[Z]"));
+        let status = build_status_bar(session, cfg, false);
 
         return ServerMsg::Render {
             panes,
@@ -1687,6 +1709,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
             total_rows,
             copy_mode: false,
             clipboard: None,
+            bell: false,
         };
     }
 
@@ -1774,8 +1797,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
         }
     }
 
-    let popup_indicator = if win.popup.is_some() { Some("[POPUP]") } else { None };
-    let status = build_status_bar(session, cfg, popup_indicator);
+    let status = build_status_bar(session, cfg, false);
 
     let border_data: Vec<(u16, u16, u16, bool)> = borders
         .iter()
@@ -1797,11 +1819,18 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
         total_rows,
         copy_mode: false,
         clipboard: None,
+        bell: false,
     }
 }
 
 /// Build the styled status bar from the user's StatusBarConfig segments.
-fn build_status_bar(session: &Session, cfg: &Config, extra: Option<&str>) -> StyledStatus {
+/// Segment text is a template: vtx's own variables (`#{session}`,
+/// `#{windows}`, `#{git}`, `#{cpu}`, ...) plus tmux formats and styles
+/// (`#S`, `#{?client_prefix,...}`, `#[fg=red]`, `%H:%M`).
+fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> StyledStatus {
+    use crate::format::{self, FormatCtx};
+    use crate::status;
+
     let status_cfg = &cfg.status_bar;
     let base = cfg.base_index;
     // A pending message (display-message, run-shell) replaces the bar.
@@ -1810,30 +1839,34 @@ fn build_status_bar(session: &Session, cfg: &Config, extra: Option<&str>) -> Sty
     {
         return StyledStatus::simple(&format!(" {text}"), (0x1a, 0x1b, 0x26), (0xe0, 0xaf, 0x68));
     }
-    use crate::status;
 
     let win = session.active_window();
+    let fctx = FormatCtx {
+        session,
+        win: session.active_window,
+        pane: win.focused_pane,
+        base_index: base,
+        pane_base_index: cfg.pane_base_index,
+        global: &cfg.options,
+        client_prefix,
+    };
 
-    // Helpers: resolve template variables in a segment's text
-    let resolve_var = |var: &str| -> Option<String> {
+    // The plain-text window list for `#{windows}` used inside other text.
+    let window_list = || -> String {
+        session
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{}:{}{}", i + base, w.name, format::window_flags(session, i)))
+            .collect::<Vec<_>>()
+            .join(" \u{2502} ")
+    };
+
+    // vtx's own template variables.
+    let vtx_var = |var: &str| -> Option<String> {
         match var {
             "session" => Some(session.name.clone()),
-            "windows" => {
-                let tabs: String = session
-                    .windows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, w)| {
-                        if i == session.active_window {
-                            format!("{}:{}*", i + base, w.name)
-                        } else {
-                            format!("{}:{}", i + base, w.name)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" \u{2502} ");
-                Some(tabs)
-            }
+            "windows" => Some(window_list()),
             "git" => {
                 let g = win.panes.get(&win.focused_pane)
                     .and_then(|p| p.read_cwd())
@@ -1868,70 +1901,71 @@ fn build_status_bar(session: &Session, cfg: &Config, extra: Option<&str>) -> Sty
         }
     };
 
-    // Resolve all template #{...} placeholders in a text string.
-    // Returns None if the resolved text ends up empty (e.g., #{git} when not in repo).
+    // Expand a segment's template. Returns None if a variable came out
+    // empty and left nothing to show (e.g. #{git} outside a repo), so the
+    // segment is dropped rather than drawn as an empty block.
     let resolve_text = |text: &str| -> Option<String> {
-        let mut result = String::new();
-        let mut rest = text;
-        let mut had_var = false;
-        let mut any_empty_var = false;
-        while let Some(start) = rest.find("#{") {
-            result.push_str(&rest[..start]);
-            let after = &rest[start + 2..];
-            if let Some(end) = after.find('}') {
-                let var_name = &after[..end];
-                had_var = true;
-                match resolve_var(var_name) {
-                    Some(val) if !val.is_empty() => result.push_str(&val),
-                    _ => { any_empty_var = true; }
-                }
-                rest = &after[end + 1..];
-            } else {
-                result.push_str(&rest[..start + 2]);
-                rest = after;
+        let had_empty = std::cell::Cell::new(false);
+        let lookup = |name: &str| {
+            let v = vtx_var(name).or_else(|| format::var(&fctx, name));
+            if v.as_deref().is_none_or(str::is_empty) {
+                had_empty.set(true);
             }
-        }
-        result.push_str(rest);
-        // If the segment was purely a template variable and it resolved empty, skip it
-        if had_var && any_empty_var && result.trim().is_empty() {
+            v
+        };
+        let result = format::expand_with(&format::strftime(text), &lookup);
+        if result.is_empty() || (had_empty.get() && result.trim().is_empty()) {
             return None;
         }
         Some(result)
     };
 
+    // A run of text with tmux `#[...]` styles split into segments.
+    let styled = |text: &str, fg, bg, bold, click: Option<String>| -> Vec<StatusSegment> {
+        format::style_runs(text, fg, bg, bold)
+            .into_iter()
+            .map(|r| StatusSegment { text: r.text, fg: r.fg, bg: r.bg, bold: r.bold, click: click.clone() })
+            .collect()
+    };
+
+    let bar_bg = status_cfg.bg.as_tuple();
+    let blend = |a: (u8, u8, u8), b: (u8, u8, u8)| {
+        (
+            ((a.0 as u16 + b.0 as u16) / 2) as u8,
+            ((a.1 as u16 + b.1 as u16) / 2) as u8,
+            ((a.2 as u16 + b.2 as u16) / 2) as u8,
+        )
+    };
+
     // Build individual window tab segments (clickable).
     let build_window_tabs = |base_fg: (u8, u8, u8), base_bg: (u8, u8, u8), bold: bool| -> Vec<StatusSegment> {
-        session.windows.iter().enumerate().map(|(i, w)| {
+        session.windows.iter().enumerate().flat_map(|(i, w)| {
             let is_active = i == session.active_window;
-            let label = if is_active {
-                format!(" {}:{}* ", i + base, w.name)
+            let wctx = fctx.for_window(i);
+            let fmt = if is_active {
+                status_cfg.window_current_format.as_ref().or(status_cfg.window_format.as_ref())
             } else {
-                format!(" {}:{} ", i + base, w.name)
+                status_cfg.window_format.as_ref()
             };
-            // Active tab gets the configured colors; inactive gets dimmed
-            let (fg, bg) = if is_active {
-                (base_fg, base_bg)
+            let label = match fmt {
+                Some(f) => format::expand(&wctx, &format::strftime(f)),
+                None => format!(" {}:{}{} ", i + base, w.name, format::window_flags(session, i)),
+            };
+            // Active tab gets the configured colours; inactive tabs are
+            // dimmed toward the bar, and flagged ones stand out (tmux's
+            // window-status-bell-style / -activity-style).
+            let (fg, bg, bold) = if is_active {
+                (base_fg, base_bg, bold)
+            } else if w.alerts.bell {
+                ((0x1a, 0x1b, 0x26), (0xf7, 0x76, 0x8e), true)
+            } else if w.alerts.activity {
+                ((0x1a, 0x1b, 0x26), (0xe0, 0xaf, 0x68), true)
+            } else if w.alerts.silence {
+                ((0x1a, 0x1b, 0x26), (0xbb, 0x9a, 0xf7), true)
             } else {
-                // Dim: blend toward the status bar background
-                let dim_fg = (
-                    ((base_fg.0 as u16 + status_cfg.bg.as_tuple().0 as u16) / 2) as u8,
-                    ((base_fg.1 as u16 + status_cfg.bg.as_tuple().1 as u16) / 2) as u8,
-                    ((base_fg.2 as u16 + status_cfg.bg.as_tuple().2 as u16) / 2) as u8,
-                );
-                let dim_bg = (
-                    ((base_bg.0 as u16 + status_cfg.bg.as_tuple().0 as u16) / 2) as u8,
-                    ((base_bg.1 as u16 + status_cfg.bg.as_tuple().1 as u16) / 2) as u8,
-                    ((base_bg.2 as u16 + status_cfg.bg.as_tuple().2 as u16) / 2) as u8,
-                );
-                (dim_fg, dim_bg)
+                (blend(base_fg, bar_bg), blend(base_bg, bar_bg), false)
             };
-            StatusSegment {
-                text: label,
-                fg,
-                bg,
-                bold: bold && is_active,
-                click: Some(format!("select-window-{}", i)),
-            }
+            styled(&label, fg, bg, bold, Some(format!("select-window-{}", i)))
         }).collect()
     };
 
@@ -1946,16 +1980,7 @@ fn build_status_bar(session: &Session, cfg: &Config, extra: Option<&str>) -> Sty
                 continue;
             }
             if let Some(text) = resolve_text(&seg.text) {
-                if text.is_empty() {
-                    continue;
-                }
-                out.push(StatusSegment {
-                    text,
-                    fg: seg.fg.as_tuple(),
-                    bg: seg.bg.as_tuple(),
-                    bold: seg.bold,
-                    click: None,
-                });
+                out.extend(styled(&text, seg.fg.as_tuple(), seg.bg.as_tuple(), seg.bold, None));
             }
         }
         out
@@ -1967,16 +1992,25 @@ fn build_status_bar(session: &Session, cfg: &Config, extra: Option<&str>) -> Sty
     // Add [+] new tab button after the left segments
     left.push(StatusSegment {
         text: " + ".to_string(),
-        fg: status_cfg.bg.as_tuple(),
+        fg: bar_bg,
         bg: (0x56, 0x5f, 0x89), // muted accent
         bold: true,
         click: Some("new-window".to_string()),
     });
 
-    // Append extra indicator (e.g., "[PREFIX]") as a bright left segment
-    if let Some(e) = extra {
+    // Mode indicators as bright left segments.
+    let mut marks = Vec::new();
+    if win.zoomed_pane.is_some() {
+        marks.push("[Z]");
+    } else if win.popup.is_some() {
+        marks.push("[POPUP]");
+    }
+    if win.flag(&cfg.options, "synchronize-panes") {
+        marks.push("[SYNC]");
+    }
+    for m in marks {
         left.push(StatusSegment {
-            text: format!(" {} ", e),
+            text: format!(" {m} "),
             fg: (0x1a, 0x1b, 0x26),
             bg: (0xe0, 0xaf, 0x68),
             bold: true,
@@ -1987,7 +2021,7 @@ fn build_status_bar(session: &Session, cfg: &Config, extra: Option<&str>) -> Sty
     StyledStatus {
         left,
         right,
-        bg: status_cfg.bg.as_tuple(),
+        bg: bar_bg,
     }
 }
 
@@ -2030,21 +2064,104 @@ fn load_plugins_from_dir(mgr: &mut PluginManager) {
     }
 }
 
-/// Drain pending PTY output from every pane of every session into its grid.
-/// Returns `true` if any pane produced output. Runs regardless of whether a
+/// Drain pending PTY output from every pane of every session into its grid,
+/// raising activity/bell/silence alerts as it goes. Returns `true` if any
+/// pane produced output or an alert changed. Runs regardless of whether a
 /// client is attached, so detached sessions don't accumulate unbounded output.
 fn drain_all_sessions(state: &mut ServerState) -> bool {
     let mut any_output = false;
+    let now = std::time::Instant::now();
+    let global = &state.config.options;
+    let base = state.config.base_index;
     for session in state.sessions.values_mut() {
-        for window in session.windows.iter_mut() {
+        let mut out = AlertOutcome::default();
+        for (wi, window) in session.windows.iter_mut().enumerate() {
+            let mut activity = false;
+            let mut bell = false;
             for pane in window.panes.values_mut() {
+                let seq = pane.output_seq;
                 if pane.drain_output() {
                     any_output = true;
                 }
+                activity |= pane.output_seq != seq;
+                bell |= std::mem::take(&mut pane.parser.grid.bell);
+            }
+            check_alerts(window, wi == session.active_window, activity, bell, now, global, wi + base, &mut out);
+        }
+        any_output |= out.changed;
+        if out.ring {
+            // visual-bell shows a message instead of ringing the terminal.
+            if vtx_core::options::flag(&[&session.options, global], "visual-bell") {
+                session.show_message(out.message.unwrap_or_default());
+            } else {
+                session.bell_seq = session.bell_seq.wrapping_add(1);
+            }
+            any_output = true;
+        }
+        any_output |= session.clear_active_alerts();
+    }
+    any_output
+}
+
+/// What a tick's alert checks asked the session to do.
+#[derive(Default)]
+struct AlertOutcome {
+    /// A window's alert flags changed (redraw the status bar).
+    changed: bool,
+    /// A bell should reach attached clients' terminals.
+    ring: bool,
+    /// The visual-bell message, if one rang.
+    message: Option<String>,
+}
+
+/// tmux's alerts for one window after a drain: `activity` (it produced
+/// output) and `bell` (a pane rang). Flags are only raised on windows that
+/// aren't active; `number` is the window's displayed index.
+#[allow(clippy::too_many_arguments)]
+fn check_alerts(
+    window: &mut crate::session::Window,
+    is_active: bool,
+    activity: bool,
+    bell: bool,
+    now: std::time::Instant,
+    global: &vtx_core::options::Options,
+    number: usize,
+    out: &mut AlertOutcome,
+) {
+    let monitor_activity = window.flag(global, "monitor-activity");
+    let monitor_bell = window.flag(global, "monitor-bell");
+    let silence_secs = window.number(global, "monitor-silence");
+    let alerts = &mut window.alerts;
+    if activity {
+        alerts.last_output = now;
+        alerts.silence_armed = true;
+        if monitor_activity && !is_active && !alerts.activity {
+            alerts.activity = true;
+            out.changed = true;
+        }
+    }
+    if bell && monitor_bell {
+        // Like tmux's bell-action any: a bell in any window reaches the
+        // terminal (or, with visual-bell, the status line).
+        out.ring = true;
+        if is_active {
+            out.message.get_or_insert_with(|| "Bell in current window".into());
+        } else {
+            out.message = Some(format!("Bell in window {number}"));
+            if !alerts.bell {
+                alerts.bell = true;
+                out.changed = true;
             }
         }
     }
-    any_output
+    if silence_secs > 0 && alerts.silence_armed && now.duration_since(alerts.last_output).as_secs() >= silence_secs as u64 {
+        // The timer fires once per quiet spell, like tmux's.
+        alerts.silence_armed = false;
+        if !is_active && !alerts.silence {
+            alerts.silence = true;
+            out.changed = true;
+        }
+    }
 }
 
 /// Remove panes whose process has exited, collapsing their splits and tearing
@@ -2093,8 +2210,20 @@ fn reap_dead_panes(state: &mut ServerState) -> bool {
 /// just copied. Drops copy mode if the pane went away, lost focus, or
 /// switched screens.
 fn apply_client_view(st: &ServerState, cs: &mut ClientState, msg: &mut ServerMsg) {
-    let ServerMsg::Render { panes, status, copy_mode, clipboard, .. } = msg else { return };
+    let ServerMsg::Render { panes, status, copy_mode, clipboard, bell, .. } = msg else { return };
     *clipboard = cs.pending_clipboard.take();
+    if let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get(&sid)) {
+        // Pass each bell on once; a client new to the session starts quiet.
+        if cs.seen_bell.0 == Some(session.id) && cs.seen_bell.1 != session.bell_seq {
+            *bell = true;
+        }
+        cs.seen_bell = (Some(session.id), session.bell_seq);
+        // The status bar is built without client state; redo it for a
+        // client whose prefix is down so `client_prefix` formats see it.
+        if cs.prefix {
+            *status = build_status_bar(session, &st.config, true);
+        }
+    }
     let Some(cm) = cs.copy.as_mut() else { return };
     let pane = cs
         .attached_session
@@ -2275,6 +2404,8 @@ mod tests {
             zoomed_pane: None,
             popup: None,
             current_preset: None,
+            options: Default::default(),
+            alerts: Default::default(),
         });
         session.active_window = 1;
         assert!(session.remove_pane(0, PaneId(1)));
@@ -2300,6 +2431,8 @@ mod tests {
             zoomed_pane: None,
             popup: None,
             current_preset: None,
+            options: Default::default(),
+            alerts: Default::default(),
         });
         state.sessions.insert(SessionId(1), session);
         assert!(refresh_window_names(&mut state));

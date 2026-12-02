@@ -127,6 +127,9 @@ pub enum ClientMsg {
     Command { line: String },
     /// Ask for the session/window tree (for the chooser).
     GetTree,
+    /// The client's prefix key went active or inactive, for the
+    /// `client_prefix` status format. Answered with a Render.
+    SetPrefix { active: bool },
     /// Ask for the paste buffers (for the buffer chooser).
     GetBuffers,
     /// A key pressed while in copy mode, in tmux key notation (`k`, `C-u`,
@@ -177,6 +180,9 @@ pub enum ServerMsg {
         /// Text just copied, for the client to put on the system clipboard.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clipboard: Option<String>,
+        /// A bell rang that the client should pass on to its terminal.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bell: bool,
     },
     Sessions { list: Vec<SessionInfo> },
     /// Result of a scrollback search.

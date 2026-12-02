@@ -31,6 +31,9 @@ pub struct Pane {
     pub dead: bool,
     /// PID of the child process (for reading /proc/<pid>/cwd).
     pub child_pid: Option<u32>,
+    /// Bumped whenever the program writes output (not for widget redraws),
+    /// so the server can tell activity from silence.
+    pub output_seq: u64,
 }
 
 impl Pane {
@@ -123,6 +126,7 @@ impl Pane {
                 child,
             },
             dead: false,
+            output_seq: 0,
             child_pid,
         })
     }
@@ -217,6 +221,7 @@ impl Pane {
                 child,
             },
             dead: false,
+            output_seq: 0,
             child_pid,
         })
     }
@@ -235,6 +240,7 @@ impl Pane {
                 rows,
             },
             dead: false,
+            output_seq: 0,
             child_pid: None,
         })
     }
@@ -277,6 +283,10 @@ impl Pane {
                             break;
                         }
                     }
+                }
+
+                if got_data {
+                    self.output_seq += 1;
                 }
 
                 // Drain any pending responses (e.g. cursor position reports) back to the PTY
