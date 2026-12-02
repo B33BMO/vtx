@@ -128,6 +128,16 @@ vtx --gpu
 vtx --gpu new --name dev
 ```
 
+The GPU window shares its input handling with the terminal client, so the prefix key, every default prefix binding, your `vtx.bind` bindings, the command prompt (`prefix :`, with history and prompt templates), `choose-tree` (`prefix s` / `prefix w`), the paste-buffer picker (`prefix =`), copy mode (including `/` and `?` search), and mouse reporting to programs in panes all work the same in both. Arrow keys follow each pane's cursor-key mode (DECCKM) in both clients.
+
+GPU-specific behaviour:
+
+- **Clipboard**: copy-mode yanks go to the system clipboard. If the clipboard can't be opened, vtx falls back to OSC 52 on the terminal it was started from. To paste, press `Ctrl+Shift+V` or `Shift+Insert`. The paste is bracketed when the program in the pane asked for it (DECSET 2004).
+- **Mouse**: the wheel scrolls back through history. Click a pane to focus it. Hold Shift to stop mouse events reaching a program that asked for them.
+- **Terminal-only for now**: the right-click pane menu, the theme menu (`prefix S`; use `set-theme <name>` from the prompt instead), drag-to-select, clickable status-bar segments, and dragging pane borders.
+- The built-in bitmap font covers printable ASCII only. Box-drawing characters and arrows are drawn as their closest ASCII shape, and other characters show as blanks.
+- On X11, winit needs `libxkbcommon-x11` (Debian/Ubuntu package `libxkbcommon-x11-0`).
+
 ---
 
 ## CLI Reference

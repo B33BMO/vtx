@@ -2,21 +2,29 @@
 //!
 //! winit requires owning the main thread, so this module provides a
 //! synchronous entry-point that blocks on the winit event loop.
+//!
+//! Input is translated to crossterm events (`gpu_input`) and handled by the
+//! same `ClientState` as the terminal client, so key bindings, the command
+//! prompt, choosers, copy mode, pastes and mouse passthrough behave alike.
 
-use std::sync::Arc;
+use std::time::Instant;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::ModifiersState;
 use winit::window::WindowId;
 
-use vtx_core::ipc::{ClientMsg, Direction, PaneRender, ServerMsg, StyledStatus};
-use vtx_core::PaneId;
+use vtx_core::ipc::{ClientMsg, ServerMsg};
 use vtx_renderer_gpu::GpuRenderer;
+
+use crate::gpu_input::{self, KeyInput, MouseTracker};
+use crate::keys::KeyConfig;
+use crate::state::{ClientState, Effect};
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
@@ -49,37 +57,32 @@ struct GpuApp {
     socket_path: String,
     session_name: Option<String>,
 
-    /// Tokio runtime — we keep a handle so we can spawn tasks.
-    rt: Arc<tokio::runtime::Runtime>,
+    /// Runtime the socket tasks run on. The event loop never blocks on it:
+    /// `vtx` calls this from inside `#[tokio::main]`, where `block_on`
+    /// panics.
+    rt: tokio::runtime::Handle,
 
     renderer: Option<GpuRenderer>,
-    writer: Option<tokio::net::unix::OwnedWriteHalf>,
+    /// Messages for the writer task, which owns the socket's write half.
+    out: Option<tokio::sync::mpsc::UnboundedSender<ClientMsg>>,
+    /// Signalled when the writer task has flushed everything and ended.
+    writer_done: Option<std::sync::mpsc::Receiver<()>>,
     proxy: winit::event_loop::EventLoopProxy<UserEvent>,
 
-    // Client state
-    prefix_active: bool,
-    scroll_offset: i32,
-    last_frame: Option<(Vec<PaneRender>, PaneId, Vec<(u16, u16, u16, bool)>, StyledStatus, u16)>,
+    /// Shared client state (prefix, prompt, choosers, copy mode, ...).
+    state: ClientState,
     modifiers: ModifiersState,
+    mouse: MouseTracker,
+    /// System clipboard; `None` if it couldn't be opened (then copies fall
+    /// back to OSC 52 on the launching terminal and paste is unavailable).
+    clipboard: Option<arboard::Clipboard>,
     done: bool,
 }
 
 impl GpuApp {
     fn send(&mut self, msg: ClientMsg) {
-        if let Some(ref mut writer) = self.writer {
-            let mut json = serde_json::to_string(&msg).unwrap();
-            json.push('\n');
-            let bytes = json.into_bytes();
-            // We need to write from the tokio runtime
-            let writer_ptr = writer as *mut tokio::net::unix::OwnedWriteHalf;
-            // SAFETY: we only access writer from the main thread which is
-            // also the only thread calling send().  The raw-pointer dance
-            // avoids a borrow-checker fight with &mut self.
-            let writer_ref = unsafe { &mut *writer_ptr };
-            let rt = self.rt.clone();
-            rt.block_on(async {
-                let _ = writer_ref.write_all(&bytes).await;
-            });
+        if let Some(out) = &self.out {
+            let _ = out.send(msg);
         }
     }
 
@@ -89,21 +92,84 @@ impl GpuApp {
         }
     }
 
-    fn render(&mut self) {
-        if let (Some(renderer), Some((panes, focused, borders, status, total_rows))) =
-            (&mut self.renderer, &self.last_frame)
-        {
-            if let Err(e) = renderer.render_frame(
-                panes,
-                *focused,
-                borders,
-                status,
-                *total_rows,
-                self.prefix_active,
-                None,
-            ) {
-                error!("GPU render error: {e}");
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.done = true;
+        event_loop.exit();
+    }
+
+    /// Carry out the effects from the shared client state.
+    fn apply(&mut self, effects: Vec<Effect>, event_loop: &ActiveEventLoop) {
+        for effect in effects {
+            match effect {
+                Effect::Send(msg) => self.send(msg),
+                Effect::Detach => {
+                    self.send(ClientMsg::Detach);
+                    self.quit(event_loop);
+                    return;
+                }
+                // The GPU renderer redraws the whole frame every time.
+                Effect::Redraw | Effect::Repaint => self.request_redraw(),
+                Effect::Clipboard(text) => self.set_clipboard(text),
+                Effect::Bell => {
+                    if let Some(ref r) = self.renderer {
+                        r.window().request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                    }
+                }
             }
+        }
+    }
+
+    fn set_clipboard(&mut self, text: String) {
+        if let Some(cb) = self.clipboard.as_mut() {
+            match cb.set_text(text.clone()) {
+                Ok(()) => return,
+                Err(e) => warn!("Clipboard copy failed: {e}"),
+            }
+        }
+        crate::client::copy_to_clipboard(&text);
+    }
+
+    fn paste_clipboard(&mut self, event_loop: &ActiveEventLoop) {
+        let text = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok());
+        match text {
+            Some(text) if !text.is_empty() => {
+                let fx = self.state.on_paste(&text);
+                self.apply(fx, event_loop);
+            }
+            Some(_) => {}
+            None => {
+                self.state.set_message("clipboard unavailable".into(), true);
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn handle_mouse(&mut self, me: MouseEvent, event_loop: &ActiveEventLoop) {
+        if let Some(fx) = self.state.on_mouse(&me, false) {
+            self.apply(fx, event_loop);
+            return;
+        }
+        let fx = match me.kind {
+            MouseEventKind::ScrollUp => self.state.scroll_by(3),
+            MouseEventKind::ScrollDown => self.state.scroll_by(-3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Click to focus a pane.
+                let target = self.state.frame.as_ref().and_then(|f| {
+                    crate::mouse::pane_at(&f.panes, me.column, me.row).map(|p| p.id).filter(|id| *id != f.focused)
+                });
+                target.map(|pane| Effect::Send(ClientMsg::FocusPane { pane })).into_iter().collect()
+            }
+            _ => vec![],
+        };
+        self.apply(fx, event_loop);
+    }
+
+    fn render(&mut self) {
+        let Some(renderer) = self.renderer.as_mut() else { return };
+        let (Some(f), Some(status)) = (&self.state.frame, self.state.display_status()) else { return };
+        renderer.set_overlay(self.state.overlay());
+        if let Err(e) = renderer.render_frame(&f.panes, f.focused, &f.borders, &status, f.total_rows, self.state.prefix_active, None) {
+            error!("GPU render error: {e}");
         }
     }
 }
@@ -125,6 +191,11 @@ impl ApplicationHandler<UserEvent> for GpuApp {
                 event_loop.exit();
                 return;
             }
+        }
+
+        match arboard::Clipboard::new() {
+            Ok(cb) => self.clipboard = Some(cb),
+            Err(e) => warn!("System clipboard unavailable ({e}); copies fall back to OSC 52"),
         }
 
         // Kick off the async connection from the tokio runtime.
@@ -174,7 +245,6 @@ impl ApplicationHandler<UserEvent> for GpuApp {
             let _ = proxy.send_event(UserEvent::Connected { writer });
 
             // Dedicated server message reader — forward to event loop.
-            let proxy2 = proxy.clone();
             loop {
                 line.clear();
                 match reader.read_line(&mut line).await {
@@ -186,7 +256,7 @@ impl ApplicationHandler<UserEvent> for GpuApp {
                         }
                         match serde_json::from_str::<ServerMsg>(trimmed) {
                             Ok(msg) => {
-                                if proxy2.send_event(UserEvent::ServerMsg(msg)).is_err() {
+                                if proxy.send_event(UserEvent::ServerMsg(msg)).is_err() {
                                     break;
                                 }
                             }
@@ -199,48 +269,66 @@ impl ApplicationHandler<UserEvent> for GpuApp {
                     }
                 }
             }
+            let _ = proxy.send_event(UserEvent::Error("server connection closed".into()));
         });
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Connected { writer } => {
-                self.writer = Some(writer);
+            UserEvent::Connected { mut writer } => {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                self.rt.spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        if let Err(e) = send_msg(&mut writer, &msg).await {
+                            error!("Send failed: {e}");
+                            break;
+                        }
+                    }
+                    let _ = done_tx.send(());
+                });
+                self.out = Some(tx);
+                self.writer_done = Some(done_rx);
                 // Send initial resize based on the GPU window's grid size.
                 if let Some(ref renderer) = self.renderer {
                     let (cols, rows) = renderer.size();
                     self.send(ClientMsg::Resize { cols, rows });
                 }
             }
-            UserEvent::ServerMsg(msg) => match msg {
-                ServerMsg::Render { panes, focused, borders, status, total_rows, .. } => {
-                    let mut status_display = status;
-                    if self.scroll_offset > 0 {
-                        status_display.left.push(vtx_core::ipc::StatusSegment {
-                            text: format!(" [SCROLL: +{}] ", self.scroll_offset),
-                            fg: (0x1a, 0x1b, 0x26),
-                            bg: (0x7a, 0xa2, 0xf7),
-                            bold: true,
-                            click: None,
-                        });
-                    }
-                    self.last_frame = Some((panes, focused, borders, status_display, total_rows));
+            UserEvent::ServerMsg(msg) => match self.state.on_server_msg(msg) {
+                Ok(fx) => self.apply(fx, event_loop),
+                Err(ServerMsg::Detached) => self.quit(event_loop),
+                Err(ServerMsg::ConfigReloaded) => {
+                    self.state.keys = KeyConfig::from_config(&vtx_core::config::Config::default());
+                    info!("Config reloaded — prefix: ctrl-{}", self.state.keys.prefix_key);
+                }
+                Err(ServerMsg::ThemeList { .. }) => {
+                    // The theme menu is drawn by the terminal client only.
+                    self.state.set_message("theme menu is terminal-only here; use `prefix : set-theme <name>`".into(), false);
                     self.request_redraw();
                 }
-                ServerMsg::Detached => {
-                    self.done = true;
-                    event_loop.exit();
-                }
-                ServerMsg::Error { msg } => {
-                    error!("Server error: {msg}");
-                }
-                _ => {}
+                Err(ServerMsg::Error { msg }) => error!("Server error: {msg}"),
+                Err(_) => {}
             },
             UserEvent::Error(msg) => {
-                error!("Fatal: {msg}");
-                self.done = true;
-                event_loop.exit();
+                if !self.done {
+                    error!("Fatal: {msg}");
+                }
+                self.quit(event_loop);
             }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Status-bar messages expire on a timer.
+        match self.state.message_deadline() {
+            Some(d) if d <= Instant::now() => {
+                let fx = self.state.expire_message();
+                self.apply(fx, event_loop);
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Some(d) => event_loop.set_control_flow(ControlFlow::WaitUntil(d)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 
@@ -253,8 +341,7 @@ impl ApplicationHandler<UserEvent> for GpuApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.send(ClientMsg::Detach);
-                self.done = true;
-                event_loop.exit();
+                self.quit(event_loop);
             }
 
             WindowEvent::Resized(size) => {
@@ -262,6 +349,7 @@ impl ApplicationHandler<UserEvent> for GpuApp {
                     renderer.handle_resize(size);
                     let (cols, rows) = renderer.size();
                     self.send(ClientMsg::Resize { cols, rows });
+                    self.request_redraw();
                 }
             }
 
@@ -277,137 +365,42 @@ impl ApplicationHandler<UserEvent> for GpuApp {
                 if event.state != ElementState::Pressed {
                     return;
                 }
-
-                let ctrl = self.modifiers.control_key();
-                let alt = self.modifiers.alt_key();
-                let shift = self.modifiers.shift_key();
-
-                // Prefix key: Ctrl-A
-                if !self.prefix_active && ctrl && event.logical_key == Key::Character("a".into()) {
-                    self.prefix_active = true;
+                if gpu_input::is_paste_shortcut(&event.logical_key, self.modifiers) {
+                    self.paste_clipboard(event_loop);
                     return;
                 }
-
-                if self.prefix_active {
-                    self.prefix_active = false;
-                    match &event.logical_key {
-                        Key::Character(c) if c.as_str() == "|" => {
-                            self.send(ClientMsg::Split { horizontal: true });
-                        }
-                        Key::Character(c) if c.as_str() == "-" => {
-                            self.send(ClientMsg::Split { horizontal: false });
-                        }
-                        Key::Character(c) if c.as_str() == "x" => {
-                            self.send(ClientMsg::KillPane);
-                        }
-                        Key::Character(c) if c.as_str() == "d" || c.as_str() == "D" => {
-                            self.send(ClientMsg::Detach);
-                            self.done = true;
-                            event_loop.exit();
-                        }
-                        Key::Named(NamedKey::ArrowUp) => {
-                            self.send(ClientMsg::FocusDirection { dir: Direction::Up });
-                        }
-                        Key::Named(NamedKey::ArrowDown) => {
-                            self.send(ClientMsg::FocusDirection { dir: Direction::Down });
-                        }
-                        Key::Named(NamedKey::ArrowLeft) => {
-                            self.send(ClientMsg::FocusDirection { dir: Direction::Left });
-                        }
-                        Key::Named(NamedKey::ArrowRight) => {
-                            self.send(ClientMsg::FocusDirection { dir: Direction::Right });
-                        }
-                        _ => {}
+                match gpu_input::translate_key(&event.logical_key, self.modifiers) {
+                    Some(KeyInput::Key(key)) => {
+                        let fx = self.state.on_key(key);
+                        self.apply(fx, event_loop);
                     }
-                    return;
+                    Some(KeyInput::Text(text)) => {
+                        for c in text.chars() {
+                            let fx = self.state.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                            self.apply(fx, event_loop);
+                        }
+                    }
+                    None => {}
                 }
+            }
 
-                // Scroll: Shift+PageUp/Down
-                if shift {
-                    if event.logical_key == Key::Named(NamedKey::PageUp) {
-                        self.scroll_offset += 3;
-                        self.send(ClientMsg::ScrollBack { offset: self.scroll_offset });
-                        return;
-                    }
-                    if event.logical_key == Key::Named(NamedKey::PageDown) {
-                        self.scroll_offset = (self.scroll_offset - 3).max(0);
-                        self.send(ClientMsg::ScrollBack { offset: self.scroll_offset });
-                        return;
-                    }
+            WindowEvent::CursorMoved { position, .. } => {
+                let Some((cw, ch)) = self.renderer.as_ref().map(|r| r.cell_size()) else { return };
+                if let Some(me) = self.mouse.moved(position.x, position.y, cw, ch, self.modifiers) {
+                    self.handle_mouse(me, event_loop);
                 }
+            }
 
-                // Alt bindings (focus / resize / split)
-                if alt {
-                    if shift {
-                        match &event.logical_key {
-                            Key::Character(c) if c.as_str() == "H" => {
-                                self.send(ClientMsg::ResizePane { dir: Direction::Left, amount: 5 });
-                                return;
-                            }
-                            Key::Character(c) if c.as_str() == "J" => {
-                                self.send(ClientMsg::ResizePane { dir: Direction::Down, amount: 5 });
-                                return;
-                            }
-                            Key::Character(c) if c.as_str() == "K" => {
-                                self.send(ClientMsg::ResizePane { dir: Direction::Up, amount: 5 });
-                                return;
-                            }
-                            Key::Character(c) if c.as_str() == "L" => {
-                                self.send(ClientMsg::ResizePane { dir: Direction::Right, amount: 5 });
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    match &event.logical_key {
-                        Key::Character(c) if c.as_str() == "h" => {
-                            self.send(ClientMsg::FocusDirection { dir: Direction::Left });
-                            return;
-                        }
-                        Key::Character(c) if c.as_str() == "j" => {
-                            self.send(ClientMsg::FocusDirection { dir: Direction::Down });
-                            return;
-                        }
-                        Key::Character(c) if c.as_str() == "k" => {
-                            self.send(ClientMsg::FocusDirection { dir: Direction::Up });
-                            return;
-                        }
-                        Key::Character(c) if c.as_str() == "l" => {
-                            self.send(ClientMsg::FocusDirection { dir: Direction::Right });
-                            return;
-                        }
-                        Key::Character(c) if c.as_str() == "x" => {
-                            self.send(ClientMsg::KillPane);
-                            return;
-                        }
-                        Key::Character(c) if c.as_str() == "a" => {
-                            self.send(ClientMsg::Split { horizontal: true });
-                            return;
-                        }
-                        _ => {}
-                    }
-                    return;
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(me) = self.mouse.button(state, button, self.modifiers) {
+                    self.handle_mouse(me, event_loop);
                 }
+            }
 
-                // Snap scrollback on normal typing
-                if self.scroll_offset > 0 {
-                    let is_typing = matches!(
-                        &event.logical_key,
-                        Key::Character(_)
-                            | Key::Named(NamedKey::Enter)
-                            | Key::Named(NamedKey::Backspace)
-                            | Key::Named(NamedKey::Tab)
-                    );
-                    if is_typing && !alt {
-                        self.scroll_offset = 0;
-                        self.send(ClientMsg::ScrollBack { offset: 0 });
-                    }
-                }
-
-                // Normal input — convert to bytes and send
-                let data = logical_key_to_bytes(&event.logical_key, ctrl);
-                if !data.is_empty() {
-                    self.send(ClientMsg::Input { data });
+            WindowEvent::MouseWheel { delta, .. } => {
+                let Some((_, ch)) = self.renderer.as_ref().map(|r| r.cell_size()) else { return };
+                for me in self.mouse.wheel(delta, ch, self.modifiers) {
+                    self.handle_mouse(me, event_loop);
                 }
             }
 
@@ -416,56 +409,11 @@ impl ApplicationHandler<UserEvent> for GpuApp {
     }
 }
 
-/// Convert a winit logical key to terminal byte sequence.
-fn logical_key_to_bytes(key: &Key, ctrl: bool) -> Vec<u8> {
-    match key {
-        Key::Character(c) => {
-            let s = c.as_str();
-            if ctrl && s.len() == 1 {
-                let byte = s.as_bytes()[0].to_ascii_lowercase() - b'a' + 1;
-                vec![byte]
-            } else {
-                s.as_bytes().to_vec()
-            }
-        }
-        Key::Named(named) => match named {
-            NamedKey::Enter => vec![b'\r'],
-            NamedKey::Backspace => vec![0x7f],
-            NamedKey::Tab => vec![b'\t'],
-            NamedKey::Escape => vec![0x1b],
-            NamedKey::ArrowUp => b"\x1b[A".to_vec(),
-            NamedKey::ArrowDown => b"\x1b[B".to_vec(),
-            NamedKey::ArrowRight => b"\x1b[C".to_vec(),
-            NamedKey::ArrowLeft => b"\x1b[D".to_vec(),
-            NamedKey::Home => b"\x1b[H".to_vec(),
-            NamedKey::End => b"\x1b[F".to_vec(),
-            NamedKey::Delete => b"\x1b[3~".to_vec(),
-            NamedKey::PageUp => b"\x1b[5~".to_vec(),
-            NamedKey::PageDown => b"\x1b[6~".to_vec(),
-            NamedKey::Insert => b"\x1b[2~".to_vec(),
-            NamedKey::F1 => b"\x1bOP".to_vec(),
-            NamedKey::F2 => b"\x1bOQ".to_vec(),
-            NamedKey::F3 => b"\x1bOR".to_vec(),
-            NamedKey::F4 => b"\x1bOS".to_vec(),
-            NamedKey::F5 => b"\x1b[15~".to_vec(),
-            NamedKey::F6 => b"\x1b[17~".to_vec(),
-            NamedKey::F7 => b"\x1b[18~".to_vec(),
-            NamedKey::F8 => b"\x1b[19~".to_vec(),
-            NamedKey::F9 => b"\x1b[20~".to_vec(),
-            NamedKey::F10 => b"\x1b[21~".to_vec(),
-            NamedKey::F11 => b"\x1b[23~".to_vec(),
-            NamedKey::F12 => b"\x1b[24~".to_vec(),
-            _ => vec![],
-        },
-        _ => vec![],
-    }
-}
-
 // ── Public entry point ──────────────────────────────────────────────────
 
 /// Run the GPU-accelerated attach loop.  This blocks the calling thread
 /// because winit's event loop takes ownership of the main thread.
-pub fn run_gpu_attach(socket_path: String, session_name: Option<String>) -> vtx_core::Result<()> {
+pub fn run_gpu_attach(socket_path: String, session_name: Option<String>, keys: KeyConfig) -> vtx_core::Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| vtx_core::VtxError::Other(format!("Failed to create event loop: {e}")))?;
@@ -474,28 +422,44 @@ pub fn run_gpu_attach(socket_path: String, session_name: Option<String>) -> vtx_
 
     let proxy = event_loop.create_proxy();
 
-    let rt = Arc::new(
-        tokio::runtime::Runtime::new()
-            .map_err(|e| vtx_core::VtxError::Other(format!("Failed to create runtime: {e}")))?,
-    );
+    // Use the caller's runtime if there is one (the CLI runs under
+    // `#[tokio::main]`), otherwise start our own.
+    let own_rt = match tokio::runtime::Handle::try_current() {
+        Ok(_) => None,
+        Err(_) => Some(
+            tokio::runtime::Runtime::new()
+                .map_err(|e| vtx_core::VtxError::Other(format!("Failed to create runtime: {e}")))?,
+        ),
+    };
+    let rt = own_rt.as_ref().map(|r| r.handle().clone()).unwrap_or_else(tokio::runtime::Handle::current);
 
     let mut app = GpuApp {
         socket_path,
         session_name,
         rt,
         renderer: None,
-        writer: None,
+        out: None,
+        writer_done: None,
         proxy,
-        prefix_active: false,
-        scroll_offset: 0,
-        last_frame: None,
+        state: ClientState::new(keys),
         modifiers: ModifiersState::empty(),
+        mouse: MouseTracker::default(),
+        clipboard: None,
         done: false,
     };
 
-    event_loop
+    let result = event_loop
         .run_app(&mut app)
-        .map_err(|e| vtx_core::VtxError::Other(format!("Event loop error: {e}")))?;
+        .map_err(|e| vtx_core::VtxError::Other(format!("Event loop error: {e}")));
 
-    Ok(())
+    // Let the writer flush what's queued (the Detach) before returning.
+    app.out = None;
+    if let Some(done) = app.writer_done.take() {
+        let _ = done.recv_timeout(std::time::Duration::from_millis(500));
+    }
+    drop(app);
+    if let Some(rt) = own_rt {
+        rt.shutdown_background();
+    }
+    result
 }

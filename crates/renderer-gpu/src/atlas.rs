@@ -240,14 +240,30 @@ pub fn rasterize_atlas() -> Vec<u8> {
 /// Get the UV coordinates (top-left corner) for a given ASCII character.
 /// Returns (0, 0) for characters outside the printable ASCII range.
 pub fn glyph_uv(c: char) -> (f32, f32) {
-    let code = c as u32;
-    if code < 0x20 || code > 0x7E {
+    let code = ascii_fallback(c) as u32;
+    if !(0x20..=0x7E).contains(&code) {
         // Map non-printable to space
         return (0.0, 0.0);
     }
     let idx = code - 0x20;
     let u = (idx * GLYPH_W) as f32 / ATLAS_W as f32;
     (u, 0.0)
+}
+
+/// The atlas only has printable ASCII: draw box-drawing lines, arrows and
+/// fold markers as their closest ASCII shape instead of blanks.
+pub fn ascii_fallback(c: char) -> char {
+    match c {
+        '─' | '━' | '═' => '-',
+        '│' | '┃' | '║' => '|',
+        '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' => '+',
+        '↑' | '▴' => '^',
+        '↓' | '▾' => 'v',
+        '←' | '◂' => '<',
+        '→' | '▸' => '>',
+        '…' => '.',
+        c => c,
+    }
 }
 
 /// Size of one glyph in UV coordinates.

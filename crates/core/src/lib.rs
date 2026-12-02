@@ -6,6 +6,7 @@ pub mod error;
 pub mod ipc;
 pub mod lua_config;
 pub mod options;
+pub mod overlay;
 pub mod tmux_compat;
 pub mod types;
 

@@ -15,7 +15,8 @@ use std::collections::{HashMap, HashSet};
 use vtx_core::SessionId;
 use vtx_core::command::quote;
 use vtx_core::ipc::TreeSession;
-use vtx_renderer_tty::OverlayRow;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use vtx_core::overlay::{ListOverlay, OverlayRow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
@@ -40,7 +41,16 @@ pub struct Chooser {
 
 pub const FOOTER: &str = "↑↓ move  ←→ fold  enter select  x kill  esc cancel";
 
-
+/// What a key pressed in the chooser asks the client to do.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct KeyOutcome {
+    /// Command line to send to the server.
+    pub send: Option<String>,
+    /// Close the chooser.
+    pub close: bool,
+    /// Ask the server for a fresh tree (after killing something).
+    pub refresh: bool,
+}
 
 impl Chooser {
     /// `windows_expanded`: start with every session's windows listed
@@ -223,6 +233,53 @@ impl Chooser {
                 })
             }
         }
+    }
+
+    /// Handle a key while the chooser is open.
+    pub fn handle_key(&mut self, key: &KeyEvent) -> KeyOutcome {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let mut out = KeyOutcome::default();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => out.send = self.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => out.send = self.move_by(1),
+            KeyCode::PageUp => out.send = self.move_by(-10),
+            KeyCode::PageDown => out.send = self.move_by(10),
+            KeyCode::Home | KeyCode::Char('g') => out.send = self.move_to(0),
+            KeyCode::End | KeyCode::Char('G') => out.send = self.move_to(usize::MAX / 2),
+            KeyCode::Left | KeyCode::Char('h') => out.send = self.collapse(),
+            KeyCode::Right | KeyCode::Char('l') => out.send = self.expand(),
+            KeyCode::Enter => {
+                out.send = Some(self.choose());
+                out.close = true;
+            }
+            KeyCode::Char('c') if ctrl => {
+                out.send = Some(self.cancel());
+                out.close = true;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                out.send = Some(self.cancel());
+                out.close = true;
+            }
+            KeyCode::Char('x') => {
+                out.send = self.kill();
+                out.refresh = true;
+            }
+            KeyCode::Char(d @ '0'..='9') => {
+                let n = d as usize - '0' as usize;
+                if n < self.rows().len() {
+                    self.move_to(n);
+                    out.send = Some(self.choose());
+                    out.close = true;
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The chooser as a list overlay.
+    pub fn overlay(&self) -> ListOverlay {
+        ListOverlay { title: "sessions".into(), rows: self.overlay_rows(), selected: self.selected, footer: FOOTER.into() }
     }
 
     pub fn overlay_rows(&self) -> Vec<OverlayRow> {

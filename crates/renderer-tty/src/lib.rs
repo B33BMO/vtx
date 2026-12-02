@@ -13,15 +13,7 @@ const BORDER_V: char = '│';
 const BORDER_H: char = '─';
 
 // Box-drawing characters for popup borders
-/// One row of a list overlay.
-#[derive(Debug, Clone, Default)]
-pub struct OverlayRow {
-    pub text: String,
-    /// Drawn muted (e.g. secondary rows).
-    pub dim: bool,
-    /// Drawn highlighted (e.g. where you are now).
-    pub marked: bool,
-}
+pub use vtx_core::overlay::{ListOverlay, OverlayRow};
 
 /// Terminal display width of `s`.
 fn display_width(s: &str) -> usize {
@@ -574,29 +566,18 @@ impl TtyRenderer {
         selected: usize,
         footer: &str,
     ) -> io::Result<()> {
-        let cols = self.screen_cols as usize;
-        let screen_rows = self.screen_rows as usize;
-        if cols < 12 || screen_rows < 6 {
-            return Ok(());
-        }
-        let longest = rows.iter().map(|r| display_width(&r.text)).max().unwrap_or(0);
-        let width = (longest + 4).max(display_width(footer) + 4).max(40).min(cols - 2).min(90);
-        let inner = width - 2;
-        // Leave most of the screen visible: the window behind is the preview.
-        let max_body = ((screen_rows * 45) / 100).max(3);
-        let body = rows.len().clamp(1, max_body);
-        let mx = ((cols - width) / 2) as u16;
-        let my = 1u16;
-        // Scroll so the selection stays in view.
-        let first = selected.saturating_sub(body - 1).min(rows.len().saturating_sub(body));
+        let overlay = ListOverlay { title: title.into(), rows: rows.to_vec(), selected, footer: footer.into() };
+        let Some(g) = overlay.geometry(self.screen_cols, self.screen_rows) else { return Ok(()) };
+        let (inner, body, mx, my, first) = (g.inner(), g.body, g.x, g.y, g.first);
 
-        let border = to_ct_color(&Color::Rgb(120, 160, 220));
-        let bg = to_ct_color(&Color::Rgb(22, 22, 30));
-        let fg = to_ct_color(&Color::Rgb(200, 200, 210));
-        let dim = to_ct_color(&Color::Rgb(120, 120, 140));
-        let mark = to_ct_color(&Color::Rgb(158, 206, 106));
-        let sel_fg = to_ct_color(&Color::Rgb(255, 255, 255));
-        let sel_bg = to_ct_color(&Color::Rgb(60, 90, 140));
+        use vtx_core::overlay as ov;
+        let border = to_ct_color(&ov::BORDER);
+        let bg = to_ct_color(&ov::BG);
+        let fg = to_ct_color(&ov::FG);
+        let dim = to_ct_color(&ov::DIM);
+        let mark = to_ct_color(&ov::MARK);
+        let sel_fg = to_ct_color(&ov::SEL_FG);
+        let sel_bg = to_ct_color(&ov::SEL_BG);
 
         let line = |this: &mut Self, y: u16, l: char, text: &str, r: char, tfg, tbg, bold: bool| -> io::Result<()> {
             queue!(this.stdout, cursor::MoveTo(mx, y), SetForegroundColor(border), SetBackgroundColor(bg), style::Print(l))?;

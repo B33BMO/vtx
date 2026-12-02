@@ -11,6 +11,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use vtx_core::cell::{Attr, Cell, Color};
 use vtx_core::ipc::{PaneRender, StyledStatus};
+use vtx_core::overlay::ListOverlay;
 use vtx_core::PaneId;
 use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
@@ -161,6 +162,9 @@ pub struct GpuRenderer {
     /// Back buffer of cells (same double-buffer idea as TtyRenderer, but we
     /// re-upload the whole grid each frame since GPU bandwidth is cheap).
     back: Vec<Cell>,
+
+    /// List overlay (session chooser, buffer picker) drawn over the frame.
+    overlay: Option<ListOverlay>,
 }
 
 impl GpuRenderer {
@@ -421,12 +425,23 @@ impl GpuRenderer {
             screen_cols,
             screen_rows,
             back: vec![Cell::default(); grid_size],
+            overlay: None,
         })
     }
 
     /// Current grid dimensions.
     pub fn size(&self) -> (u16, u16) {
         (self.screen_cols, self.screen_rows)
+    }
+
+    /// Size of one cell in pixels, for mapping pointer positions to cells.
+    pub fn cell_size(&self) -> (u32, u32) {
+        (atlas::GLYPH_W, atlas::GLYPH_H)
+    }
+
+    /// Set (or clear) the list overlay drawn on top of every frame.
+    pub fn set_overlay(&mut self, overlay: Option<ListOverlay>) {
+        self.overlay = overlay;
     }
 
     /// Reference to the underlying window.
@@ -463,6 +478,7 @@ impl GpuRenderer {
     }
 
     /// Render a frame — same signature as `TtyRenderer::render_frame`.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
         panes: &[PaneRender],
@@ -627,13 +643,34 @@ impl GpuRenderer {
                     self.set_back(col, status_y, Cell { c: ch, fg: seg_fg, bg: seg_bg, attr: seg_attr });
                     col += 1;
                 }
-                if i + 1 < right_segs.len() {
-                    if col < cols {
-                        let next_bg = Color::Rgb(right_segs[i + 1].bg.0, right_segs[i + 1].bg.1, right_segs[i + 1].bg.2);
-                        self.set_back(col, status_y, Cell { c: '\u{e0b2}', fg: next_bg, bg: seg_bg, attr: Attr::empty() });
-                        col += 1;
-                    }
+                if i + 1 < right_segs.len() && col < cols {
+                    let next_bg = Color::Rgb(right_segs[i + 1].bg.0, right_segs[i + 1].bg.1, right_segs[i + 1].bg.2);
+                    self.set_back(col, status_y, Cell { c: '\u{e0b2}', fg: next_bg, bg: seg_bg, attr: Attr::empty() });
+                    col += 1;
                 }
+            }
+        }
+
+        // Cursor: a reversed block on the focused pane (copy mode moves it too).
+        if let Some(p) = panes.iter().find(|p| p.id == focused)
+            && p.cursor_visible
+            && p.cursor_x < p.cols
+            && p.cursor_y < p.rows
+        {
+            let (x, y) = (p.x + p.cursor_x, p.y + p.cursor_y);
+            if x < cols && y < status_y {
+                let idx = y as usize * cols as usize + x as usize;
+                if let Some(cell) = self.back.get_mut(idx) {
+                    cell.attr.toggle(Attr::REVERSE);
+                }
+            }
+        }
+
+        // List overlay on top of everything.
+        let overlay_cells = self.overlay.as_ref().map(|o| o.cells(cols, rows)).unwrap_or_default();
+        for (x, y, cell) in overlay_cells {
+            if x < cols && y < rows {
+                self.set_back(x, y, cell);
             }
         }
 
@@ -744,11 +781,6 @@ impl GpuRenderer {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
-
-        // Cursor handling — request redraw with cursor position info
-        // (In a full integration this would drive a cursor overlay; for now
-        // the bitmap renderer doesn't draw a blinking cursor.)
-        let _focused_pane = panes.iter().find(|p| p.id == focused);
 
         Ok(())
     }
