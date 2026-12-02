@@ -678,6 +678,14 @@ impl Grid {
         result
     }
 
+    pub fn set_scrollback_limit(&mut self, limit: usize) {
+        self.scrollback_limit = limit;
+        let excess = self.scrollback.len().saturating_sub(limit);
+        self.scrollback.drain(..excess);
+        self.scrollback_wrapped.drain(..excess);
+        self.scrollback_evicted += excess as u64;
+    }
+
     /// How many scrollback lines are available.
     pub fn scrollback_len(&self) -> usize {
         self.scrollback.len()

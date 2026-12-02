@@ -138,7 +138,7 @@ async fn run() -> vtx_core::Result<()> {
                 eprintln!("vtx: no server running");
                 std::process::exit(1);
             }
-            let line = argv.iter().map(|a| vtx_core::command::quote(a)).collect::<Vec<_>>().join(" ");
+            let line = vtx_core::command::quote_argv(&argv);
             let client = vtx_client::VtxClient::new(&config);
             match client.send_command(ClientMsg::Command { line }).await? {
                 ServerMsg::CommandResult { output, error } => {

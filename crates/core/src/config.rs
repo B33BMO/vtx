@@ -18,6 +18,8 @@ pub struct Config {
     pub status_fg: (u8, u8, u8),
     /// User-defined keybindings from Lua config
     pub bindings: Vec<KeyBinding>,
+    #[serde(default = "crate::bindings::defaults")]
+    pub tables: crate::bindings::Tables,
     /// Structured status bar configuration
     pub status_bar: lua_config::StatusBarConfig,
     /// Animation settings
@@ -45,6 +47,7 @@ impl Default for Config {
             status_bg: lua_cfg.status_bg.as_tuple(),
             status_fg: lua_cfg.status_fg.as_tuple(),
             bindings: lua_cfg.bindings,
+            tables: lua_cfg.tables,
             status_bar: lua_cfg.status_bar,
             animations: lua_cfg.animations,
             base_index: lua_cfg.base_index,
@@ -55,6 +58,32 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Read a typed option, falling back to the equivalent legacy Lua setting.
+    pub fn option(&self, local: Option<&crate::options::Options>, name: &str) -> Option<crate::options::OptionValue> {
+        use crate::options::OptionValue::{Number, String};
+        if let Some(value) = local.and_then(|o| o.get(name)).or_else(|| self.options.get(name)) {
+            return Some(value.clone());
+        }
+        match name {
+            "prefix" => Some(String(crate::bindings::normalize(&self.prefix))),
+            "default-shell" => Some(String(self.default_shell.clone())),
+            "history-limit" => Some(Number(self.scrollback as i64)),
+            "base-index" => Some(Number(self.base_index as i64)),
+            "pane-base-index" => Some(Number(self.pane_base_index as i64)),
+            "window-status-format" => self.status_bar.window_format.clone().map(String).or_else(|| crate::options::lookup(&[], name)),
+            "window-status-current-format" => self.status_bar.window_current_format.clone().map(String).or_else(|| crate::options::lookup(&[], name)),
+            _ => crate::options::lookup(&[], name),
+        }
+    }
+
+    pub fn string(&self, local: Option<&crate::options::Options>, name: &str) -> String {
+        self.option(local, name).map_or_else(String::new, |v| v.to_string())
+    }
+
+    pub fn number(&self, local: Option<&crate::options::Options>, name: &str) -> usize {
+        match self.option(local, name) { Some(crate::options::OptionValue::Number(n)) => n as usize, _ => 0 }
+    }
+
     /// Reload config values from a Lua config, preserving the socket path.
     pub fn reload_from_lua(&mut self, lua_cfg: lua_config::LuaConfig) {
         self.prefix = lua_cfg.prefix;
@@ -63,6 +92,7 @@ impl Config {
         self.status_bg = lua_cfg.status_bg.as_tuple();
         self.status_fg = lua_cfg.status_fg.as_tuple();
         self.bindings = lua_cfg.bindings;
+        self.tables = lua_cfg.tables;
         self.status_bar = lua_cfg.status_bar;
         self.animations = lua_cfg.animations;
         self.base_index = lua_cfg.base_index;

@@ -557,7 +557,7 @@ impl GpuRenderer {
         }
 
         // Status bar
-        let status_y = rows.saturating_sub(1);
+        let status_y = status.row(rows).unwrap_or(rows);
         let gap_bg = Color::Rgb(status.bg.0, status.bg.1, status.bg.2);
 
         // Fill entire status row with gap bg
@@ -658,7 +658,7 @@ impl GpuRenderer {
             && p.cursor_y < p.rows
         {
             let (x, y) = (p.x + p.cursor_x, p.y + p.cursor_y);
-            if x < cols && y < status_y {
+            if x < cols && y < rows && y != status_y {
                 let idx = y as usize * cols as usize + x as usize;
                 if let Some(cell) = self.back.get_mut(idx) {
                     cell.attr.toggle(Attr::REVERSE);

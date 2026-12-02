@@ -121,6 +121,7 @@ pub fn var(ctx: &FormatCtx, name: &str) -> Option<String> {
             let levels: [&Options; 2] = match def.scope {
                 Scope::Window => [&w.options, ctx.global],
                 Scope::Session => [&s.options, ctx.global],
+                Scope::Server => [ctx.global, ctx.global],
             };
             options::lookup(&levels, name)?.to_string()
         }

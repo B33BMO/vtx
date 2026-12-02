@@ -62,6 +62,8 @@ pub const BUFFER_FOOTER: &str = "↑↓ move  enter paste  d delete  esc cancel"
 pub struct ClientState {
     pub keys: KeyConfig,
     pub prefix_active: bool,
+    live_keys: Option<keys::LiveKeys>,
+    pub mouse: bool,
     pub scroll_offset: i32,
     /// Whether the server has this client in copy mode.
     pub copy_mode: bool,
@@ -85,6 +87,8 @@ impl ClientState {
         ClientState {
             keys,
             prefix_active: false,
+            live_keys: None,
+            mouse: true,
             scroll_offset: 0,
             copy_mode: false,
             frame: None,
@@ -147,9 +151,9 @@ impl ClientState {
     pub fn display_status(&self) -> Option<StyledStatus> {
         let status = &self.frame.as_ref()?.status;
         Some(if let Some(p) = &self.prompt {
-            p.status(status)
+            StyledStatus { top: status.top, ..p.status(status) }
         } else if let Some((text, is_error, _)) = &self.message {
-            StyledStatus::simple(&format!(" {text}"), MESSAGE_FG, if *is_error { ERROR_BG } else { INFO_BG })
+            StyledStatus { top: status.top, ..StyledStatus::simple(&format!(" {text}"), MESSAGE_FG, if *is_error { ERROR_BG } else { INFO_BG }) }
         } else {
             let mut s = status.clone();
             if self.scroll_offset > 0 {
@@ -209,6 +213,22 @@ impl ClientState {
                 }
                 self.frame = Some(Frame { panes, focused, borders, status, total_rows });
                 fx.push(Effect::Redraw);
+            }
+            ServerMsg::Bindings { tables, prefix, prefix2, repeat_time, mouse } => {
+                self.mouse = mouse;
+                self.live_keys = Some(keys::LiveKeys {
+                    tables, prefix: vtx_core::bindings::normalize(&prefix), prefix2: vtx_core::bindings::normalize(&prefix2), repeat_time,
+                    next_table: None, repeat_until: None,
+                });
+                return Ok(vec![]);
+            }
+            ServerMsg::CopySearch { backward } => {
+                self.prompt = Some(PromptState::search(backward));
+                return Ok(vec![Effect::Redraw]);
+            }
+            ServerMsg::KeyTable { table } => {
+                if let Some(keys) = &mut self.live_keys { keys.next_table = Some(table); }
+                return Ok(vec![]);
             }
             ServerMsg::Buffers { list } => {
                 if self.picker_pending || self.picker.is_some() {
@@ -311,13 +331,14 @@ impl ClientState {
 
         // === Copy mode runs on the server: send it the keys ===
         // (The prefix still works, so `prefix d` etc. do too.)
-        if action.is_none() && self.copy_mode && !self.prefix_active && !self.keys.is_prefix(&key) {
+        let prefix = self.live_keys.as_ref().map_or_else(|| self.keys.is_prefix(&key), |live| live.is_prefix(&key) || live.next_table.is_some());
+        if action.is_none() && self.copy_mode && !self.prefix_active && !prefix {
             let alt = key.modifiers.contains(KeyModifiers::ALT);
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             let prompt = match key.code {
                 _ if alt || ctrl => None,
-                crossterm::event::KeyCode::Char('/') => Some(PromptState::search(false)),
-                crossterm::event::KeyCode::Char('?') => Some(PromptState::search(true)),
+                crossterm::event::KeyCode::Char('/') if self.live_keys.is_none() => Some(PromptState::search(false)),
+                crossterm::event::KeyCode::Char('?') if self.live_keys.is_none() => Some(PromptState::search(true)),
                 crossterm::event::KeyCode::Char(':') => Some(PromptState::new(":", "", None)),
                 _ => None,
             };
@@ -341,7 +362,10 @@ impl ClientState {
             None => {
                 let was = self.prefix_active;
                 let app_cursor = self.focused_modes().app_cursor;
-                let a = keys::process_key(key, &mut self.prefix_active, &self.keys, app_cursor);
+                let a = match &mut self.live_keys {
+                    Some(live) => live.process(key, &mut self.prefix_active, app_cursor, std::time::Instant::now()),
+                    None => keys::process_key(key, &mut self.prefix_active, &self.keys, app_cursor),
+                };
                 if was != self.prefix_active {
                     // The server tracks it for `client_prefix` in status formats.
                     fx.push(Effect::Send(ClientMsg::SetPrefix { active: self.prefix_active }));

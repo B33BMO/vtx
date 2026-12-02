@@ -209,13 +209,16 @@ When you run `vtx <command>` from inside a pane, vtx works out which pane you ty
 | `join-pane` (`joinp`, `move-pane`) | `-h/-v`, `-d`, `-s pane`, `-t pane`: move a pane next to another, across windows or sessions |
 | `move-window` (`movew`) / `swap-window` (`swapw`) | `-s window`, `-t window` (`-t other:` moves to another session) |
 | `new-session` (`new`) | `-d`, `-s name`, `-n window-name`, `-c dir`, `[command]` |
-| `switch-client` (`switchc`) | `-t session[:window]`, `-n` / `-p` / `-l` |
+| `switch-client` (`switchc`) | `-t session[:window]`, `-n` / `-p` / `-l`, `-T key-table` |
 | `send-prefix` | send the prefix key to the pane |
 | `list-sessions` (`ls`) / `list-windows` (`lsw`) / `list-panes` (`lsp`) / `list-commands` | |
 | `source-file` (`source`) | `[path]` (Lua config) |
 | `command-prompt` | `-p prompt`, `-I initial`, `[template]` (`%%` is replaced by what you type) |
 | `set-buffer` (`setb`) | `-b name`, `-a` append, `-n new-name`, `data` |
-| `set-option` (`set`) / `set-window-option` (`setw`) | `-g` global, `-u` unset, `-w` window, `-q` quiet, `-t target`, `option [value]` (see [Options](#options)) |
+| `set-option` (`set`) / `set-window-option` (`setw`) | `-g` global, `-s` server, `-w` window, `-u` unset, `-a` append string, `-o` only if unset at this scope, `-q` quiet, `-t target`, `option [value]` |
+| `show-options` (`show`) / `show-window-options` (`showw`) | `-g` global, `-s` server, `-w` window, `-v` values only, `-t target`, `[option]` |
+| `bind-key` (`bind`) / `unbind-key` (`unbind`) | `-T table`, `-n` root, `-r` repeatable (bind), `-a` clear the table (unbind) |
+| `list-keys` (`lsk`) | `-T table` to filter; otherwise shows every table |
 | `paste-buffer` (`pasteb`) | `-b name`, `-t pane`, `-d` delete after, `-p` bracketed, `-r` keep LF |
 | `list-buffers` (`lsb`) / `show-buffer` (`showb`) / `delete-buffer` (`deleteb`) | `-b name` |
 | `save-buffer` (`saveb`) / `load-buffer` (`loadb`) | `-b name`, `path` (`-a` appends on save) |
@@ -250,6 +253,25 @@ Options are set with `set-option` / `set-window-option` (`set` / `setw`), from t
 | `monitor-bell` | window | `on` | Flag the window with `!` when a program in it rings the bell (BEL) while it isn't the current window, and pass the bell on to your terminal. |
 | `monitor-silence` | window | `0` | Seconds of no output after which the window is flagged with `~` (`0` is off). |
 | `visual-bell` | session | `off` | Show `Bell in window N` in the status line instead of ringing your terminal. |
+| `prefix` / `prefix2` | session | `C-a` / `None` | Primary and secondary prefix key. Use tmux names such as `C-b`. |
+| `repeat-time` | session | `500` | Repeat window in milliseconds after a repeatable prefix binding; `0` disables repeat. |
+| `base-index` / `pane-base-index` | session / window | `0` | First displayed window / pane number. |
+| `status` / `status-position` | session | `on` / `bottom` | Show the status bar; use `top` or `bottom`. |
+| `status-interval` | session | `15` | Periodic status refresh in seconds; `0` disables periodic refresh, not event-driven updates. |
+| `history-limit` | session | `50000` | Maximum retained scrollback lines per pane. |
+| `mouse` | session | `on` | Capture mouse input for vtx and its panes. |
+| `default-shell` / `default-command` | session | `$SHELL` or `/bin/sh` / empty | Shell and optional command for new panes. |
+| `automatic-rename` / `allow-rename` | window | `on` / `off` | Follow the running program or allow a pane's OSC title to name the tab. |
+| `set-titles` | session | `off` | Set the outer terminal or window title to `session: window`. |
+| `mode-keys` | window | `vi` | Choose `copy-mode-vi` or `copy-mode`; Emacs mode currently uses vi defaults in the latter table. |
+| `status-left` / `status-right` | session | theme | Replace the theme's status segments on either side with a tmux format string. |
+| `window-status-format` / `window-status-current-format` | window | theme | Format a tab or the current tab. |
+| `status-style` | session | theme | Status bar colors and weight, e.g. `fg=white,bg=red,bold`. |
+| `window-status-style` / `window-status-current-style` | window | theme | Style normal and selected tabs. |
+| `window-status-activity-style` / `window-status-bell-style` | window | theme | Override alert tab colors. |
+| `escape-time` / `renumber-windows` | server / session | `10` / `on` | Accepted for config compatibility. Terminal escape decoding and compact window numbering are unchanged. |
+
+Session and window overrides are included in session saves; global options are not.
 
 ```bash
 vtx setw synchronize-panes          # toggle for the current window
@@ -269,6 +291,20 @@ Panes get `VTX=1` in their environment so shells and scripts can tell they're in
 ## Keybindings
 
 The default prefix key is **Ctrl-a** (like GNU screen). Press the prefix, release, then press the action key.
+
+### Runtime bindings
+
+The server shares key tables across clients. Changes take effect without reattaching and last until server restart or config reload. `prefix` is the default table; `root` (`-n`) handles direct keys. `unbind -a` clears the selected table, including defaults. `-r` lets another repeatable prefix key run within `repeat-time` without another prefix press. `switch-client -T name` selects a custom table for the next key on the attached client.
+
+```sh
+vtx bind -n M-x display-message hi
+vtx bind -r n next-window
+vtx bind -T copy-mode-vi y send-keys -X copy-selection-and-cancel
+vtx bind -T menu w new-window
+vtx bind m switch-client -T menu
+vtx list-keys -T prefix
+vtx unbind -n M-x
+```
 
 ### Prefix Keys (Ctrl-a + key)
 
@@ -505,7 +541,7 @@ vtx.status_bg = "#1a1b26"
 
 `source-file` (and `vtx source --file`) also reads any non-`.lua` file as a tmux config.
 
-Imported: `prefix`, `default-shell`, `history-limit`, `base-index`, `pane-base-index`, `status-left`, `status-right`, `window-status-format`, `window-status-current-format` (`-a` appends), the [options](#options) (`synchronize-panes`, `monitor-activity`, `monitor-bell`, `monitor-silence`, `visual-bell`), and every `bind` / `unbind` (`-n`, `-r`, `-T root`/`prefix`, `\;` chains, `\` line continuations). A binding keeps its tmux command line, so anything in the [command list](#commands) works as-is. Lines vtx can't use yet (other options, `-T copy-mode-vi` tables, `run`) are skipped and logged by the server.
+`set` / `setw`, `bind` and `unbind` use the same grammar as live commands. Imported options provide global defaults. All key tables, including `copy-mode-vi` and custom tables, are supported. Use `\;` to chain commands within a binding and `\` for a line continuation. Unsupported directives such as `run-shell` at config load time are skipped and logged.
 
 Key matching follows tmux: `bind R` and `bind r` are different keys, and `M-H`, `M-S-h` and `vtx.bind("alt", "H", ...)` all mean Alt+Shift+h. When two bindings use the same key, the later one wins.
 
@@ -713,6 +749,9 @@ end)
 | `vtx.split(horizontal)` | Split the focused pane. `true` = side-by-side, `false` = top/bottom |
 | `vtx.new_window(name)` | Create a new window. Name is optional (`nil` for default) |
 | `vtx.run(command)` | Split and run a shell command in the new pane |
+| `vtx.command(line[, callback])` | Queue a vtx server command. Returns `true` if queued or `nil, error` on submission failure. After the hook returns, `callback(output, error)` receives a Lua array of output lines and an error string or `nil`. |
+
+For example, `vtx.command("list-windows", function(lines, err) if not err then vtx.notify(table.concat(lines, ", ")) end end)`. This runs through the same server executor as the CLI; client-only UI commands still need the client. WASM plugins can submit commands with `env.vtx_command(ptr, len) -> i32` (`0` queued, `-1` rejected); the WASM ABI does not return deferred output.
 | `vtx.set_layout(preset)` | Apply a layout preset: `"main-vertical"`, `"main-horizontal"`, `"tiled"`, `"even-h"`, `"even-v"` |
 | `vtx.rename_window(name)` | Rename the active window |
 | `vtx.zoom()` | Toggle zoom on the focused pane |

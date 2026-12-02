@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 pub enum Scope {
     Session,
     Window,
+    Server,
 }
 
 /// What kind of value an option holds.
@@ -32,6 +33,33 @@ pub struct OptionDef {
 
 /// Every option vtx understands.
 pub const OPTIONS: &[OptionDef] = &[
+    OptionDef { name: "prefix", scope: Scope::Session, kind: Kind::String, default: "C-a" },
+    OptionDef { name: "prefix2", scope: Scope::Session, kind: Kind::String, default: "None" },
+    OptionDef { name: "repeat-time", scope: Scope::Session, kind: Kind::Number, default: "500" },
+    OptionDef { name: "base-index", scope: Scope::Session, kind: Kind::Number, default: "0" },
+    OptionDef { name: "pane-base-index", scope: Scope::Window, kind: Kind::Number, default: "0" },
+    OptionDef { name: "status", scope: Scope::Session, kind: Kind::Flag, default: "on" },
+    OptionDef { name: "status-position", scope: Scope::Session, kind: Kind::String, default: "bottom" },
+    OptionDef { name: "status-interval", scope: Scope::Session, kind: Kind::Number, default: "15" },
+    OptionDef { name: "history-limit", scope: Scope::Session, kind: Kind::Number, default: "50000" },
+    OptionDef { name: "escape-time", scope: Scope::Server, kind: Kind::Number, default: "10" },
+    OptionDef { name: "mouse", scope: Scope::Session, kind: Kind::Flag, default: "on" },
+    OptionDef { name: "default-shell", scope: Scope::Session, kind: Kind::String, default: "/bin/sh" },
+    OptionDef { name: "default-command", scope: Scope::Session, kind: Kind::String, default: "" },
+    OptionDef { name: "renumber-windows", scope: Scope::Session, kind: Kind::Flag, default: "on" },
+    OptionDef { name: "automatic-rename", scope: Scope::Window, kind: Kind::Flag, default: "on" },
+    OptionDef { name: "allow-rename", scope: Scope::Window, kind: Kind::Flag, default: "off" },
+    OptionDef { name: "set-titles", scope: Scope::Session, kind: Kind::Flag, default: "off" },
+    OptionDef { name: "mode-keys", scope: Scope::Window, kind: Kind::String, default: "vi" },
+    OptionDef { name: "status-left", scope: Scope::Session, kind: Kind::String, default: "" },
+    OptionDef { name: "status-right", scope: Scope::Session, kind: Kind::String, default: "" },
+    OptionDef { name: "window-status-format", scope: Scope::Window, kind: Kind::String, default: "" },
+    OptionDef { name: "window-status-current-format", scope: Scope::Window, kind: Kind::String, default: "" },
+    OptionDef { name: "status-style", scope: Scope::Session, kind: Kind::String, default: "" },
+    OptionDef { name: "window-status-style", scope: Scope::Window, kind: Kind::String, default: "" },
+    OptionDef { name: "window-status-current-style", scope: Scope::Window, kind: Kind::String, default: "" },
+    OptionDef { name: "window-status-activity-style", scope: Scope::Window, kind: Kind::String, default: "" },
+    OptionDef { name: "window-status-bell-style", scope: Scope::Window, kind: Kind::String, default: "" },
     OptionDef { name: "monitor-activity", scope: Scope::Window, kind: Kind::Flag, default: "off" },
     OptionDef { name: "monitor-bell", scope: Scope::Window, kind: Kind::Flag, default: "on" },
     OptionDef { name: "monitor-silence", scope: Scope::Window, kind: Kind::Number, default: "0" },
@@ -75,16 +103,24 @@ impl OptionDef {
         match (self.kind, value) {
             (Kind::Flag, None) => Ok(OptionValue::Flag(!matches!(current, OptionValue::Flag(true)))),
             (_, None) => Err(format!("{}: missing value", self.name)),
+            (Kind::Flag, Some("both")) if self.name == "visual-bell" => Ok(OptionValue::Flag(true)),
             (Kind::Flag, Some(v)) => parse_flag(v)
                 .map(OptionValue::Flag)
                 .ok_or_else(|| format!("{}: bad value: {v} (use on or off)", self.name)),
             (Kind::Number, Some(v)) => v
                 .parse::<i64>()
                 .ok()
-                .filter(|n| *n >= 0)
+                .filter(|n| *n >= 0 && (self.name != "history-limit" || *n <= 1_000_000))
                 .map(OptionValue::Number)
                 .ok_or_else(|| format!("{}: bad number: {v}", self.name)),
-            (Kind::String, Some(v)) => Ok(OptionValue::String(v.to_string())),
+            (Kind::String, Some(v)) => {
+                match self.name {
+                    "prefix" | "prefix2" => Ok(OptionValue::String(crate::bindings::normalize(v))),
+                    "mode-keys" if !matches!(v, "vi" | "emacs") => Err("mode-keys: use vi or emacs".into()),
+                    "status-position" if !matches!(v, "top" | "bottom") => Err("status-position: use top or bottom".into()),
+                    _ => Ok(OptionValue::String(v.to_string())),
+                }
+            }
         }
     }
 
@@ -132,6 +168,24 @@ pub fn lookup(levels: &[&Options], name: &str) -> Option<OptionValue> {
         .iter()
         .find_map(|o| o.get(name).cloned())
         .or_else(|| find(name).map(|d| d.default_value()))
+}
+
+/// Apply a set/unset to one level, using its inherited value when needed.
+pub fn update(local: &mut Options, parent: Option<&Options>, change: &crate::command::SetOption) -> Result<(), String> {
+    let def = find(&change.name).ok_or_else(|| format!("unknown option: {}", change.name))?;
+    if change.only_unset && local.get(def.name).is_some() { return Ok(()); }
+    if change.unset { local.unset(def.name); return Ok(()); }
+    let current = local.get(def.name).or_else(|| parent.and_then(|p| p.get(def.name))).cloned().unwrap_or_else(|| def.default_value());
+    let mut value = def.parse(change.value.as_deref(), &current)?;
+    if change.append {
+        let (OptionValue::String(mut prefix), OptionValue::String(suffix)) = (current, value) else {
+            return Err(format!("{}: append requires a string option", def.name));
+        };
+        prefix.push_str(&suffix);
+        value = def.parse(Some(&prefix), &def.default_value())?;
+    }
+    local.set(def.name, value);
+    Ok(())
 }
 
 /// A flag option through `levels`; unknown or non-flag options are off.

@@ -296,7 +296,14 @@ impl ApplicationHandler<UserEvent> for GpuApp {
                 }
             }
             UserEvent::ServerMsg(msg) => match self.state.on_server_msg(msg) {
-                Ok(fx) => self.apply(fx, event_loop),
+                Ok(fx) => {
+                    if let Some(renderer) = &self.renderer
+                        && let Some(title) = self.state.frame.as_ref().and_then(|f| f.status.title.as_ref())
+                    {
+                        renderer.window().set_title(title);
+                    }
+                    self.apply(fx, event_loop);
+                },
                 Err(ServerMsg::Detached) => self.quit(event_loop),
                 Err(ServerMsg::ConfigReloaded) => {
                     self.state.keys = KeyConfig::from_config(&vtx_core::config::Config::default());
@@ -391,13 +398,13 @@ impl ApplicationHandler<UserEvent> for GpuApp {
                 }
             }
 
-            WindowEvent::MouseInput { state, button, .. } => {
+            WindowEvent::MouseInput { state, button, .. } if self.state.mouse => {
                 if let Some(me) = self.mouse.button(state, button, self.modifiers) {
                     self.handle_mouse(me, event_loop);
                 }
             }
 
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, .. } if self.state.mouse => {
                 let Some((_, ch)) = self.renderer.as_ref().map(|r| r.cell_size()) else { return };
                 for me in self.mouse.wheel(delta, ch, self.modifiers) {
                     self.handle_mouse(me, event_loop);

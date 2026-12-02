@@ -80,9 +80,9 @@ pub fn command_action(line: &str) -> InputAction {
 pub fn tmux_key_name(key: &KeyEvent) -> Option<String> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let base = match key.code {
         KeyCode::Char(' ') => "Space".to_string(),
-        KeyCode::Char(c) if ctrl => format!("C-{}", c.to_ascii_lowercase()),
         KeyCode::Char(c) => c.to_string(),
         KeyCode::Enter => "Enter".into(),
         KeyCode::Esc => "Escape".into(),
@@ -96,9 +96,16 @@ pub fn tmux_key_name(key: &KeyEvent) -> Option<String> {
         KeyCode::PageDown => "NPage".into(),
         KeyCode::Backspace => "BSpace".into(),
         KeyCode::Tab => "Tab".into(),
+        KeyCode::BackTab => "BTab".into(),
+        KeyCode::Insert => "Insert".into(),
+        KeyCode::Delete => "Delete".into(),
+        KeyCode::F(n) => format!("F{n}"),
         _ => return None,
     };
-    Some(if alt { format!("M-{base}") } else { base })
+    let ctrl = if ctrl { "C-" } else { "" };
+    let alt = if alt { "M-" } else { "" };
+    let shift = if shift && !matches!(key.code, KeyCode::BackTab) { "S-" } else { "" };
+    Some(vtx_core::bindings::normalize(&format!("{ctrl}{alt}{shift}{base}")))
 }
 
 /// Returns true if this key event is "normal typing" that should snap scroll back to bottom.
@@ -147,7 +154,11 @@ pub fn action_from_name(name: &str) -> InputAction {
         "settings" => InputAction::OpenSettings,
         // Anything else is a command line: `vtx.bind("prefix", "S",
         // "split-window -h -c '#{pane_current_path}'")`.
-        other => command_action(other),
+        other => {
+            if let Some(index) = other.strip_prefix("select-window-index ").and_then(|n| n.parse().ok()) {
+                InputAction::Send(ClientMsg::SelectWindow { index })
+            } else { command_action(other) }
+        },
     }
 }
 
@@ -274,6 +285,50 @@ fn check_user_binding(key: &KeyEvent, prefix_active: bool, cfg: &KeyConfig) -> O
         .rev()
         .find(|b| binding_matches(b, key, prefix_active))
         .map(|b| action_from_name(&b.action))
+}
+
+pub struct LiveKeys {
+    pub tables: vtx_core::bindings::Tables,
+    pub prefix: String,
+    pub prefix2: String,
+    pub repeat_time: u64,
+    pub next_table: Option<String>,
+    pub repeat_until: Option<std::time::Instant>,
+}
+
+impl LiveKeys {
+    pub fn is_prefix(&self, key: &KeyEvent) -> bool {
+        tmux_key_name(key).is_some_and(|k| k == self.prefix || k == self.prefix2)
+    }
+
+    pub fn process(&mut self, key: KeyEvent, active: &mut bool, app_cursor: bool, now: std::time::Instant) -> InputAction {
+        let name = tmux_key_name(&key);
+        let get = |table: &str| self.tables.get(table).and_then(|t| t.get(name.as_deref()?));
+        let action = |b: &vtx_core::bindings::Binding| if b.legacy { action_from_name(&b.line) } else { command_action(&b.line) };
+        let repeat = self.repeat_until.take().is_some_and(|end| now < end);
+        if let Some(table) = self.next_table.take() {
+            return get(&table).map_or(InputAction::None, action);
+        }
+        let explicit = std::mem::take(active);
+        if explicit || repeat {
+            if let Some(b) = get("prefix").filter(|b| explicit || b.repeat) {
+                if b.repeat && self.repeat_time > 0 {
+                    self.repeat_until = now.checked_add(std::time::Duration::from_millis(self.repeat_time));
+                }
+                return action(b);
+            }
+            if explicit {
+                // The double-prefix escape hatch sends the actual prefix key.
+                return if self.is_prefix(&key) && self.tables.get("prefix").is_some_and(|t| !t.is_empty()) {
+                    InputAction::Send(ClientMsg::Input { data: key_event_to_bytes(&key, app_cursor) })
+                } else { InputAction::None };
+            }
+        }
+        if let Some(b) = get("root") { return action(b); }
+        if self.is_prefix(&key) { *active = true; return InputAction::None; }
+        let data = key_event_to_bytes(&key, app_cursor);
+        if data.is_empty() { InputAction::None } else { InputAction::Send(ClientMsg::Input { data }) }
+    }
 }
 
 /// Process a key event, handling prefix mode and direct bindings.
@@ -552,6 +607,23 @@ mod tests {
         assert!(prefix);
         let action = process_key(ev(KeyCode::Char('c'), KeyModifiers::NONE), &mut prefix, &cfg, false);
         assert!(matches!(action, InputAction::Send(ClientMsg::Command { ref line }) if line == "split-window -h"));
+    }
+
+    #[test]
+    fn live_repeat_obeys_deadline_and_binding_flags() {
+        use std::time::{Duration, Instant};
+        let mut live = LiveKeys { tables: vtx_core::bindings::defaults(), prefix: "C-b".into(), prefix2: "None".into(), repeat_time: 500, next_table: None, repeat_until: None };
+        vtx_core::bindings::insert(&mut live.tables, "prefix", "r", "next-window".into(), true, false);
+        let now = Instant::now();
+        let mut active = true;
+        let r = ev(KeyCode::Char('r'), KeyModifiers::NONE);
+        let c = ev(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert!(matches!(live.process(r, &mut active, false, now), InputAction::Send(ClientMsg::Command { .. })));
+        assert!(matches!(live.process(r, &mut active, false, now + Duration::from_millis(499)), InputAction::Send(ClientMsg::Command { .. })));
+        assert!(matches!(live.process(r, &mut active, false, now + Duration::from_millis(999)), InputAction::Send(ClientMsg::Input { .. })));
+        active = true;
+        live.process(r, &mut active, false, now);
+        assert!(matches!(live.process(c, &mut active, false, now), InputAction::Send(ClientMsg::Input { .. })));
     }
 
     #[test]

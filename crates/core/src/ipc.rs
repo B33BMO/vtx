@@ -25,6 +25,8 @@ pub struct SavedWindow {
     pub panes: Vec<SavedPane>,
     pub layout: String, // serialized layout JSON
     pub focused_pane: u32,
+    #[serde(default)]
+    pub options: crate::options::Options,
 }
 
 /// Full saved session state.
@@ -34,6 +36,26 @@ pub struct SavedSession {
     pub windows: Vec<SavedWindow>,
     pub active_window: usize,
     pub saved_at: u64,
+    #[serde(default)]
+    pub options: crate::options::Options,
+}
+
+#[cfg(test)]
+mod saved_options_tests {
+    use super::*;
+
+    #[test]
+    fn options_round_trip_and_old_saves_default_to_inheritance() {
+        let json = r#"{"name":"test","windows":[{"name":"first","panes":[],"layout":"","focused_pane":0}],"active_window":0,"saved_at":0}"#;
+        let mut saved: SavedSession = serde_json::from_str(json).unwrap();
+        assert!(saved.options.get("prefix").is_none());
+        assert!(saved.windows[0].options.get("synchronize-panes").is_none());
+        saved.options.set_str("prefix", Some("C-b")).unwrap();
+        saved.windows[0].options.set_str("synchronize-panes", Some("on")).unwrap();
+        let restored: SavedSession = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(restored.options, saved.options);
+        assert_eq!(restored.windows[0].options, saved.windows[0].options);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +185,9 @@ impl LayoutPreset {
 /// Messages sent from server to client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMsg {
+    Bindings { tables: crate::bindings::Tables, prefix: String, prefix2: String, repeat_time: u64, mouse: bool },
+    KeyTable { table: String },
+    CopySearch { backward: bool },
     SessionReady {
         session: SessionId,
         cols: u16,
@@ -255,12 +280,22 @@ pub struct StatusSegment {
 /// Styled status bar with independently colored left/right segments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StyledStatus {
+    #[serde(default)]
+    pub top: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub title: Option<String>,
     pub left: Vec<StatusSegment>,
     pub right: Vec<StatusSegment>,
     pub bg: (u8, u8, u8),
 }
 
 impl StyledStatus {
+    pub fn row(&self, rows: u16) -> Option<u16> {
+        (!self.hidden && rows > 0).then(|| if self.top { 0 } else { rows - 1 })
+    }
+
     /// Flatten all segments into a plain string (for backward-compatible rendering).
     pub fn to_plain_text(&self) -> String {
         let left: String = self.left.iter().map(|s| s.text.as_str()).collect();
@@ -275,6 +310,9 @@ impl StyledStatus {
     /// Create a simple single-segment status (for search mode, scroll indicators, etc.)
     pub fn simple(text: &str, fg: (u8, u8, u8), bg: (u8, u8, u8)) -> Self {
         StyledStatus {
+            top: false,
+            hidden: false,
+            title: None,
             left: vec![StatusSegment {
                 text: text.to_string(),
                 fg,

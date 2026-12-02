@@ -123,8 +123,6 @@ impl VtxClient {
         // Send initial resize
         if let Ok((cols, rows)) = crossterm::terminal::size() {
             send_msg(&mut writer, &ClientMsg::Resize { cols, rows }).await?;
-            reader.read_line(&mut line).await?;
-            line.clear();
         }
 
         let mut renderer = TtyRenderer::new()?;
@@ -304,8 +302,24 @@ impl VtxClient {
                 // Server messages (from dedicated reader task)
                 result = server_msg_rx.recv() => {
                     let Some(msg) = result else { break }; // reader task ended
+                    let old_mouse = state.mouse;
+                    let old_title = state.frame.as_ref().and_then(|f| f.status.title.clone());
                     match state.on_server_msg(msg) {
-                        Ok(fx) => apply!(fx),
+                        Ok(fx) => {
+                            if state.mouse != old_mouse {
+                                if state.mouse {
+                                    crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+                                } else {
+                                    crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
+                                }
+                            }
+                            if let Some(title) = state.frame.as_ref().and_then(|f| f.status.title.as_ref())
+                                && old_title.as_ref() != Some(title)
+                            {
+                                crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle(title))?;
+                            }
+                            apply!(fx);
+                        },
                         Err(ServerMsg::ThemeList { themes, active }) => {
                             settings_themes = themes;
                             settings_active_theme = active;
@@ -337,6 +351,7 @@ impl VtxClient {
                 // Terminal events (keyboard, mouse, resize)
                 Some(term_event) = event_rx.recv() => {
                     match term_event {
+                        TermEvent::Mouse(_) if !state.mouse => {},
                         TermEvent::Mouse(me) if context_menu_open => {
                             // Context menu is open — handle menu mouse interactions
                             let menu_width = CONTEXT_MENU_ITEMS.iter().map(|s| s.len()).max().unwrap_or(0) + 4;
@@ -482,8 +497,7 @@ impl VtxClient {
                                 MouseEventKind::Down(MouseButton::Left) => {
                                     // Check if click is on the status bar
                                     let (_scols, srows) = renderer.screen_size();
-                                    let status_row = srows.saturating_sub(1);
-                                    if me.row == status_row {
+                                    if state.frame.as_ref().and_then(|f| f.status.row(srows)) == Some(me.row) {
                                         // Hit-test click zones
                                         let mut clicked_action: Option<String> = None;
                                         for zone in &renderer.click_zones {

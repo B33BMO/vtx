@@ -1,6 +1,7 @@
 pub mod animation;
 pub mod cell;
 pub mod command;
+pub mod bindings;
 pub mod config;
 pub mod error;
 pub mod ipc;

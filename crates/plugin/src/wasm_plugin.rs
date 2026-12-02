@@ -180,6 +180,14 @@ impl WasmPlugin {
             )
             .map_err(|e| format!("linker error: {e}"))?;
 
+        // Submit a vtx command; execution is deferred until the hook returns.
+        linker.func_wrap("env", "vtx_command", |mut caller: Caller<'_, PluginState>, ptr: i32, len: i32| -> i32 {
+            let line = read_wasm_string(&mut caller, ptr, len);
+            if line.trim().is_empty() || vtx_core::command::parse(&line).is_err() { return -1; }
+            let action = PluginAction::VtxCommand { line, reply: None };
+            if caller.data().actions.lock().unwrap().try_push(action) { 0 } else { -1 }
+        }).map_err(|e| format!("linker error: {e}"))?;
+
         // Host function: vtx_set_layout(ptr, len) — preset name string
         linker
             .func_wrap(

@@ -16,12 +16,35 @@ pub enum PluginAction {
     Notify { message: String },
     NewWindow { name: Option<String> },
     RunCommand { command: String },
+    VtxCommand { line: String, reply: Option<CommandReply> },
     SetLayout { preset: String },
     RenameWindow { name: String },
     ZoomPane,
     SelectWindow { index: usize },
     KillPane,
     Popup { command: Option<String> },
+}
+
+#[derive(Clone)]
+pub struct CommandReply {
+    callback: LuaFunction,
+    queue: Arc<Mutex<ActionQueue>>,
+}
+
+impl std::fmt::Debug for CommandReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommandReply")
+    }
+}
+
+impl CommandReply {
+    pub fn deliver(self, output: Vec<String>, error: Option<String>) -> Vec<PluginAction> {
+        if let Err(e) = self.callback.call::<()>((output, error)) {
+            warn!("plugin command callback failed: {e}");
+            self.queue.lock().unwrap().clear();
+        }
+        self.queue.lock().unwrap().take()
+    }
 }
 
 /// Maximum number of actions a single plugin call may queue. Excess actions are
@@ -37,9 +60,13 @@ pub struct ActionQueue {
 
 impl ActionQueue {
     pub fn push(&mut self, action: PluginAction) {
-        if self.inner.len() < MAX_PLUGIN_ACTIONS {
-            self.inner.push(action);
-        }
+        self.try_push(action);
+    }
+
+    pub fn try_push(&mut self, action: PluginAction) -> bool {
+        if self.inner.len() >= MAX_PLUGIN_ACTIONS { return false; }
+        self.inner.push(action);
+        true
     }
 
     pub fn clear(&mut self) {
@@ -209,6 +236,18 @@ impl LuaPlugin {
                 Ok(())
             })?;
             vtx.set("run", run_command)?;
+
+            let queue = Arc::clone(&actions);
+            vtx.set("command", lua.create_function(move |_, (line, callback): (String, Option<LuaFunction>)| {
+                if let Err(e) = vtx_core::command::parse(&line) {
+                    return Ok((None, Some(e)));
+                }
+                let reply = callback.map(|callback| CommandReply { callback, queue: Arc::clone(&queue) });
+                if !queue.lock().unwrap().try_push(PluginAction::VtxCommand { line, reply }) {
+                    return Ok((None, Some("plugin action queue is full".to_string())));
+                }
+                Ok((Some(true), None))
+            })?)?;
 
             // vtx.set_layout(preset) — apply a layout preset by name
             let actions_ref = Arc::clone(&actions);

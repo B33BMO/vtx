@@ -19,6 +19,14 @@ use crate::ipc::{Direction, LayoutPreset};
 /// comment. An unquoted `;` at the end of a token (or `\;` on its own, as
 /// written in tmux.conf bindings) separates commands.
 pub fn tokenize(line: &str) -> Result<Vec<Vec<String>>, String> {
+    tokenize_impl(line, false)
+}
+
+// Internal marker distinguishes an escaped nested separator from a quoted
+// literal semicolon. It is consumed when encoding the bound command.
+const BIND_SEPARATOR: &str = "\0vtx-bind-separator";
+
+fn tokenize_impl(line: &str, binding_lists: bool) -> Result<Vec<Vec<String>>, String> {
     let mut commands: Vec<Vec<String>> = Vec::new();
     let mut argv: Vec<String> = Vec::new();
     let mut tok = String::new();
@@ -68,7 +76,11 @@ pub fn tokenize(line: &str) -> Result<Vec<Vec<String>>, String> {
                 // `\;` standing alone is tmux.conf's way of writing a separator
                 // that survives to the bound command.
                 Some(';') if !in_tok && matches!(chars.peek(), None | Some(' ' | '\t')) => {
-                    end_command(&mut argv, &mut commands);
+                    if binding_lists && argv.first().is_some_and(|s| matches!(s.as_str(), "bind" | "bind-key")) {
+                        argv.push(BIND_SEPARATOR.into());
+                    } else {
+                        end_command(&mut argv, &mut commands);
+                    }
                 }
                 Some(ch) => {
                     in_tok = true;
@@ -111,6 +123,21 @@ pub fn quote(arg: &str) -> String {
     } else {
         format!("'{}'", arg.replace('\'', r"'\''"))
     }
+}
+
+/// Encode argv as one command without losing quoted arguments.
+pub fn quote_argv(argv: &[String]) -> String {
+    let cmd = argv.first().and_then(|a| canonical(a));
+    let bind_key = if cmd == Some("bind-key") {
+        Args::parse(&argv[1..], "nr", "TN").ok().map(|a| argv.len() - a.positional.len())
+    } else if cmd == Some("unbind-key") {
+        Args::parse(&argv[1..], "an", "T").ok().map(|a| argv.len() - a.positional.len())
+    } else { None };
+    argv.iter().enumerate().map(|(i, a)| match (a.as_str(), bind_key) {
+        (";", Some(k)) if i == k => "';'".into(),
+        (";", Some(k)) if cmd == Some("bind-key") && i > k => r"\;".into(),
+        _ => quote(a),
+    }).collect::<Vec<_>>().join(" ")
 }
 
 /// Parsed flags and positional arguments, getopt-style.
@@ -190,6 +217,20 @@ impl Args {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SetOption {
+    pub name: String,
+    pub value: Option<String>,
+    pub global: bool,
+    pub unset: bool,
+    pub window: bool,
+    pub server: bool,
+    pub quiet: bool,
+    pub append: bool,
+    pub only_unset: bool,
+    pub target: Option<String>,
+}
+
 /// A single parsed command. `target` fields hold an unresolved tmux target
 /// (`session:window.pane`, `%pane-id`, `$session-id`); the server resolves
 /// them against its state.
@@ -238,10 +279,14 @@ pub enum Command {
     MoveWindow { source: Option<String>, target: Option<String> },
     SwapWindow { source: Option<String>, target: Option<String> },
     NewSession { name: Option<String>, detached: bool, window_name: Option<String>, cwd: Option<String>, command: Option<String> },
-    SwitchClient { target: Option<String>, next: bool, previous: bool, last: bool },
+    SwitchClient { target: Option<String>, next: bool, previous: bool, last: bool, table: Option<String> },
+    BindKey { table: String, key: String, line: String, repeat: bool },
+    UnbindKey { table: String, key: Option<String> },
+    ListKeys { table: Option<String> },
     /// `set-option` / `set-window-option`. With no `value`, a flag option
     /// toggles. `window` is `-w` (or the `setw` spelling).
-    SetOption { name: String, value: Option<String>, global: bool, unset: bool, window: bool, quiet: bool, target: Option<String> },
+    SetOption(SetOption),
+    ShowOptions { name: Option<String>, global: bool, window: bool, server: bool, value_only: bool, target: Option<String> },
     // vtx extensions
     Widget { kind: String },
     SetTheme { name: String },
@@ -277,6 +322,9 @@ impl Command {
 /// error messages.
 pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("break-pane", &["breakp"], "[-d] [-n window-name] [-s src-pane]"),
+    ("bind-key", &["bind"], "[-nr] [-T table] key command ..."),
+    ("unbind-key", &["unbind"], "[-an] [-T table] [key]"),
+    ("list-keys", &["lsk"], "[-T table]"),
     ("choose-buffer", &[], ""),
     ("choose-tree", &[], "[-s|-w]"),
     ("command-prompt", &[], "[-p prompt] [-I initial] [template]"),
@@ -317,7 +365,9 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("send-keys", &["send"], "[-lX] [-t target-pane] key ..."),
     ("send-prefix", &[], "[-t target-pane]"),
     ("set-buffer", &["setb"], "[-a] [-b buffer-name] [-n new-name] data"),
-    ("set-option", &["set"], "[-gquw] [-t target] option [value]"),
+    ("set-option", &["set"], "[-agoqsuw] [-t target] option [value]"),
+    ("show-options", &["show"], "[-gwsv] [-t target] [option]"),
+    ("show-window-options", &["showw"], "[-gv] [-t target] [option]"),
     ("set-window-option", &["setw"], "[-gqu] [-t target-window] option [value]"),
     ("set-theme", &[], "name"),
     ("show-buffer", &["showb"], "[-b buffer-name]"),
@@ -490,20 +540,56 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
         }
         "switch-client" => {
             let a = p("lnprEZ", "ctTO")?;
-            Command::SwitchClient { target: a.value('t'), next: a.has('n'), previous: a.has('p'), last: a.has('l') }
+            Command::SwitchClient { target: a.value('t'), next: a.has('n'), previous: a.has('p'), last: a.has('l'), table: a.value('T') }
+        }
+        "bind-key" | "unbind-key" | "list-keys" => {
+            let a = match cmd {
+                "bind-key" => p("nr", "TN")?,
+                "unbind-key" => p("an", "T")?,
+                _ => p("", "T")?,
+            };
+            let table = a.value('T');
+            let default_table = || if a.has('n') { "root".into() } else { "prefix".into() };
+            let key = a.positional.first().cloned();
+            match cmd {
+                "bind-key" => {
+                    let key = key.ok_or("bind-key: missing key")?;
+                    let body = &a.positional[1..];
+                    if body.is_empty() { return Err("bind-key: missing command".into()); }
+                    let line = body.iter().map(|arg| match arg.as_str() {
+                        BIND_SEPARATOR => ";".into(),
+                        ";" => "';'".into(),
+                        _ => quote(arg),
+                    }).collect::<Vec<_>>().join(" ");
+                    Command::BindKey { table: table.unwrap_or_else(default_table), key, line, repeat: a.has('r') }
+                }
+                "unbind-key" => {
+                    if !a.has('a') && key.is_none() { return Err("unbind-key: missing key".into()); }
+                    if a.positional.len() > usize::from(!a.has('a')) { return Err("unbind-key: too many arguments".into()); }
+                    Command::UnbindKey { table: table.unwrap_or_else(default_table), key: if a.has('a') { None } else { key } }
+                }
+                _ if key.is_some() => return Err("list-keys: too many arguments".into()),
+                _ => Command::ListKeys { table },
+            }
         }
         "choose-tree" => {
             let a = p("sGNrwZ", "fFKO")?;
             Command::ChooseTree { windows_expanded: a.has('w') }
         }
         "set-option" | "set-window-option" => {
-            // -s/-p/-o/-F/-a are accepted for tmux.conf compatibility.
-            let a = p("gquwsopFa", "t")?;
-            let (global, unset, quiet, target) = (a.has('g'), a.has('u'), a.has('q'), a.value('t'));
-            let window = cmd == "set-window-option" || a.has('w');
-            let mut pos = a.positional.into_iter();
-            let name = pos.next().ok_or_else(|| format!("{cmd}: missing option"))?;
-            Command::SetOption { name, value: pos.next(), global, unset, window, quiet, target }
+            let a = p("gquwsoa", "t")?;
+            let name = a.positional.first().cloned().ok_or_else(|| format!("{cmd}: missing option"))?;
+            if a.positional.len() > 2 { return Err(format!("{cmd}: too many arguments")); }
+            Command::SetOption(SetOption {
+                name, value: a.positional.get(1).cloned(), global: a.has('g'), unset: a.has('u'),
+                window: cmd == "set-window-option" || a.has('w'), server: a.has('s'),
+                quiet: a.has('q'), append: a.has('a'), only_unset: a.has('o'), target: a.value('t'),
+            })
+        }
+        "show-options" | "show-window-options" => {
+            let a = p("gwsv", "t")?;
+            if a.positional.len() > 1 { return Err(format!("{cmd}: too many arguments")); }
+            Command::ShowOptions { name: a.positional.first().cloned(), global: a.has('g'), window: cmd == "show-window-options" || a.has('w'), server: a.has('s'), value_only: a.has('v'), target: a.value('t') }
         }
         "widget" => Command::Widget { kind: need(&p("", "")?, "widget kind")? },
         "set-theme" => Command::SetTheme { name: need(&p("", "")?, "theme name")? },
@@ -524,7 +610,7 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
 
 /// Parse a full command line into its commands.
 pub fn parse(line: &str) -> Result<Vec<Command>, String> {
-    tokenize(line)?.iter().map(|argv| parse_argv(argv)).collect()
+    tokenize_impl(line, true)?.iter().map(|argv| parse_argv(argv)).collect()
 }
 
 /// Translate a tmux key name (`Enter`, `C-c`, `M-x`, `Up`, `F5`) into the
@@ -682,6 +768,8 @@ mod tests {
     fn every_listed_command_parses() {
         for (name, _, _) in COMMANDS {
             let line = match *name {
+                "bind-key" => "bind-key a new-window".into(),
+                "unbind-key" => "unbind-key -a".into(),
                 "rename-window" | "rename-session" | "run-shell" | "widget" | "set-option" | "set-window-option" | "set-theme" | "swap-pane" | "save-buffer" | "load-buffer" => continue,
                 n => n.to_string(),
             };
@@ -690,14 +778,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_key_tables_and_binding_chains() {
+        let mut cmds = parse(r"bind -nrT menu M-x display-message 'hi there' \; new-window ; unbind -a -T prefix ; list-keys -T menu").unwrap();
+        assert_eq!(cmds.remove(0), Command::BindKey { table: "menu".into(), key: "M-x".into(), line: "display-message 'hi there' ; new-window".into(), repeat: true });
+        assert_eq!(cmds.remove(0), Command::UnbindKey { table: "prefix".into(), key: None });
+        assert_eq!(cmds.remove(0), Command::ListKeys { table: Some("menu".into()) });
+        assert!(parse("bind -n x").is_err());
+    }
+
+    #[test]
     fn parse_set_option() {
         assert_eq!(
             parse("setw synchronize-panes").unwrap()[0],
-            Command::SetOption { name: "synchronize-panes".into(), value: None, global: false, unset: false, window: true, quiet: false, target: None }
+            Command::SetOption(SetOption { name: "synchronize-panes".into(), window: true, ..Default::default() })
         );
         assert_eq!(
             parse("set -wg -t 2 monitor-silence 10").unwrap()[0],
-            Command::SetOption { name: "monitor-silence".into(), value: Some("10".into()), global: true, unset: false, window: true, quiet: false, target: Some("2".into()) }
+            Command::SetOption(SetOption { name: "monitor-silence".into(), value: Some("10".into()), global: true, window: true, target: Some("2".into()), ..Default::default() })
         );
         assert!(parse("set-option").is_err());
     }

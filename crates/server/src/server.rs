@@ -43,9 +43,12 @@ struct ClientState {
 /// Shared server state behind a mutex.
 struct ServerState {
     config: Config,
+    tables: vtx_core::bindings::Tables,
+    binding_revision: u64,
     sessions: HashMap<SessionId, Session>,
     next_session_id: u32,
     plugins: PluginManager,
+    plugin_depth: usize,
     /// Name of the currently active theme.
     active_theme: String,
     /// Frame counter bumped whenever any session drains new output. Clients
@@ -69,11 +72,15 @@ impl ServerState {
         let (frame_tx, _frame_rx) = watch::channel(0u64);
         let (shell_results_tx, shell_results_rx) = std::sync::mpsc::channel();
 
+        let tables = config.tables.clone();
         ServerState {
             config,
+            tables,
+            binding_revision: 0,
             sessions: HashMap::new(),
             next_session_id: 0,
             plugins,
+            plugin_depth: 0,
             active_theme: "Tokyo Night".to_string(),
             frame_tx,
             animations: AnimationRegistry::default(),
@@ -82,6 +89,23 @@ impl ServerState {
             buffers: Default::default(),
         }
     }
+}
+
+fn binding_update(st: &ServerState, cs: &ClientState, last: &mut Option<(SessionId, u64)>) -> Option<String> {
+    let sid = cs.attached_session?;
+    let key = (sid, st.binding_revision);
+    if *last == Some(key) { return None; }
+    let session = st.sessions.get(&sid)?;
+    *last = Some(key);
+    let levels = [&session.options, &st.config.options];
+    let msg = ServerMsg::Bindings {
+        tables: st.tables.clone(),
+        prefix: st.config.string(Some(&session.options), "prefix"),
+        prefix2: vtx_core::options::lookup(&levels, "prefix2").map_or_else(String::new, |v| v.to_string()),
+        repeat_time: vtx_core::options::number(&levels, "repeat-time") as u64,
+        mouse: vtx_core::options::flag(&levels, "mouse"),
+    };
+    Some(serde_json::to_string(&msg).unwrap() + "\n")
 }
 
 pub struct VtxServer {
@@ -154,6 +178,10 @@ impl VtxServer {
                 }
                 drained |= reap_dead_panes(&mut st);
                 drained |= update_status_messages(&mut st);
+                drained |= st.sessions.values().any(|s| {
+                    let seconds = st.config.number(Some(&s.options), "status-interval");
+                    seconds != 0 && (ticks as usize).is_multiple_of(seconds.saturating_mul(125))
+                });
                 let now = std::time::Instant::now();
                 let done = st.animations.prune(now);
                 for kind in &done {
@@ -250,6 +278,7 @@ async fn handle_client(
         }
     });
 
+    let mut last_bindings = None;
     // Main message loop — only uses cancel-safe channel receives
     loop {
         tokio::select! {
@@ -263,7 +292,8 @@ async fn handle_client(
                         st.sessions.get(&sid).map(|session| {
                             let mut msg = build_render_msg_scrolled(session, cs.cols, cs.rows, cs.scroll_offset, &st.config, Some(&st.animations));
                             apply_client_view(&st, &mut cs, &mut msg);
-                            let mut json = serde_json::to_string(&msg).unwrap();
+                            let mut json = binding_update(&st, &cs, &mut last_bindings).unwrap_or_default();
+                            json.push_str(&serde_json::to_string(&msg).unwrap());
                             json.push('\n');
                             json
                         })
@@ -285,7 +315,7 @@ async fn handle_client(
             result = msg_rx.recv() => {
                 match result {
                     Some(msg) => {
-                        let response = {
+                        let (response, bindings) = {
                             let mut st = state.lock().await;
                             let is_command = matches!(msg, ClientMsg::Command { .. });
                             let is_typing = matches!(msg, ClientMsg::Input { .. } | ClientMsg::PaneInput { .. } | ClientMsg::ScrollBack { .. });
@@ -295,8 +325,10 @@ async fn handle_client(
                                 // Name new windows now rather than at the next refresh.
                                 refresh_window_names(&mut st);
                             }
+                            let st = &mut *st;
+                            let config = &st.config;
                             if let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get_mut(&sid)) {
-                                session.area = (cs.cols, cs.rows.saturating_sub(1));
+                                session.area = (cs.cols, pane_rows(config, &session.options, cs.rows));
                                 // Size panes of a newly selected window, which
                                 // may have been laid out at an older size.
                                 session.reflow_active();
@@ -313,13 +345,19 @@ async fn handle_client(
                             for session in st.sessions.values_mut() {
                                 session.note_focus();
                             }
-                            response
+                            let bindings = binding_update(st, &cs, &mut last_bindings);
+                            (response, bindings)
                         };
 
                         let is_shutdown = matches!(response, ServerMsg::ServerShutdown);
 
-                        let mut json = serde_json::to_string(&response).unwrap();
-                        json.push('\n');
+                        let response_json = serde_json::to_string(&response).unwrap() + "\n";
+                        let bindings = bindings.unwrap_or_default();
+                        let json = if matches!(response, ServerMsg::SessionReady { .. }) {
+                            response_json + &bindings
+                        } else {
+                            bindings + &response_json
+                        };
                         let mut w = writer.lock().await;
                         if w.write_all(json.as_bytes()).await.is_err() {
                             break;
@@ -370,10 +408,10 @@ fn handle_message(
             st.next_session_id += 1;
 
             let pane_id = PaneId(0);
-            // Use client's terminal size minus 1 row for status bar
-            let pane_rows = cs.rows.saturating_sub(1);
-
-            match Pane::spawn(pane_id, cs.cols, pane_rows, &st.config.default_shell) {
+            let pane_rows = pane_rows(&st.config, &Default::default(), cs.rows);
+            let shell = st.config.string(None, "default-shell");
+            let command = st.config.string(None, "default-command");
+            match Pane::spawn_with(pane_id, cs.cols, pane_rows, &shell, None, (!command.is_empty()).then_some(command.as_str())) {
                 Ok(pane) => {
                     let session = Session::new(sid, session_name, pane);
                     st.sessions.insert(sid, session);
@@ -450,7 +488,7 @@ fn handle_message(
             if let Some(sid) = cs.attached_session {
                 if let Some(session) = st.sessions.get_mut(&sid) {
                     // Recalculate layout and resize each pane to its rect
-                    let pane_area_rows = rows.saturating_sub(1); // status bar
+                    let pane_area_rows = pane_rows(&st.config, &session.options, rows);
                     let rects = session.resolve_layout(cols, pane_area_rows);
                     let win = session.active_window_mut();
                     for (pid, rect) in &rects {
@@ -548,10 +586,18 @@ fn handle_message(
         }
         ClientMsg::Command { line } => commands::run(st, cs, &line),
         ClientMsg::CopyKey { key } => {
-            if let Some((cmd, arg)) = crate::copy_mode::vi_key(&key)
-                && let Err(e) = commands::copy_command(st, cs, cmd, arg)
+            let table = cs.attached_session.and_then(|sid| st.sessions.get(&sid)).map(|s| {
+                if st.config.string(Some(&s.active_window().options), "mode-keys") == "emacs" { "copy-mode" } else { "copy-mode-vi" }
+            });
+            if cs.copy.is_some()
+                && let Some(binding) = table.and_then(|t| st.tables.get(t)).and_then(|t| t.get(&vtx_core::bindings::normalize(&key)))
             {
-                return ServerMsg::CommandResult { output: vec![], error: Some(e) };
+                let line = binding.line.clone();
+                let result = commands::run(st, cs, &line);
+                st.frame_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if !matches!(&result, ServerMsg::CommandResult { output, error: None } if output.is_empty()) {
+                    return result;
+                }
             }
             match cs.attached_session.and_then(|sid| st.sessions.get(&sid)) {
                 Some(session) => build_render_msg(session, cs.cols, cs.rows, &st.config),
@@ -1234,6 +1280,9 @@ fn handle_message(
             match result {
                 Ok(lua_cfg) => {
                     st.config.reload_from_lua(lua_cfg);
+                    st.tables = st.config.tables.clone();
+                    st.binding_revision = st.binding_revision.wrapping_add(1);
+                    st.frame_tx.send_modify(|v| *v = v.wrapping_add(1));
                     info!("Config reloaded{}", path.map(|p| format!(" from {p}")).unwrap_or_default());
                     ServerMsg::ConfigReloaded
                 }
@@ -1299,8 +1348,26 @@ fn process_plugin_actions(
 ) {
     use vtx_plugin::lua_plugin::PluginAction;
 
+    // A command can fire another hook. Bound reentrant calls so a plugin
+    // cannot recurse indefinitely by running new-window from a window hook.
+    if actions.is_empty() || st.plugin_depth >= 8 { return; }
+    st.plugin_depth += 1;
     for action in actions {
         match action {
+            PluginAction::VtxCommand { line, reply } => {
+                let (output, error) = match commands::run(st, cs, &line) {
+                    ServerMsg::CommandResult { output, error } => (output, error),
+                    ServerMsg::Error { msg } => (vec![], Some(msg)),
+                    ServerMsg::ServerShutdown => std::process::exit(0),
+                    _ => (vec![], None),
+                };
+                if let Some(reply) = reply {
+                    process_plugin_actions(st, cs, reply.deliver(output, error));
+                } else if let Some(error) = error {
+                    warn!("plugin command failed: {error}");
+                }
+                st.frame_tx.send_modify(|v| *v = v.wrapping_add(1));
+            }
             PluginAction::Notify { message } => {
                 info!("[plugin] {message}");
             }
@@ -1462,6 +1529,7 @@ fn process_plugin_actions(
             }
         }
     }
+    st.plugin_depth -= 1;
 }
 
 /// Directory where saved sessions are stored.
@@ -1500,6 +1568,7 @@ fn save_session_to_disk(session: &Session) -> std::result::Result<(), String> {
             panes: saved_panes,
             layout: layout_json,
             focused_pane: win.focused_pane.0,
+            options: win.options.clone(),
         });
     }
 
@@ -1508,6 +1577,7 @@ fn save_session_to_disk(session: &Session) -> std::result::Result<(), String> {
         windows: saved_windows,
         active_window: session.active_window,
         saved_at: now,
+        options: session.options.clone(),
     };
 
     let dir = sessions_dir();
@@ -1534,8 +1604,8 @@ fn restore_session_from_disk(
     let sid = SessionId(st.next_session_id);
     st.next_session_id += 1;
 
-    let pane_rows = cs.rows.saturating_sub(1);
-    let shell = st.config.default_shell.clone();
+    let pane_rows = pane_rows(&st.config, &saved.options, cs.rows);
+    let shell = st.config.string(Some(&saved.options), "default-shell");
 
     // Build the first window's first pane to create the session
     let first_saved_win = saved.windows.first()
@@ -1551,11 +1621,14 @@ fn restore_session_from_disk(
     }.map_err(|e| format!("spawn pane: {e}"))?;
 
     let mut session = Session::new(sid, saved.name.clone(), first_pane);
+    session.options = saved.options.clone();
 
     // Restore the first window's remaining panes and layout
     {
         let win = &mut session.windows[0];
         win.name = first_saved_win.name.clone();
+        win.auto_name = first_saved_win.auto_name;
+        win.options = first_saved_win.options.clone();
 
         // Spawn remaining panes for the first window
         for sp in first_saved_win.panes.iter().skip(1) {
@@ -1613,7 +1686,7 @@ fn restore_session_from_disk(
             zoomed_pane: None,
             popup: None,
             current_preset: None,
-            options: Default::default(),
+            options: saved_win.options.clone(),
             alerts: Default::default(),
         };
         session.windows.push(win);
@@ -1657,12 +1730,17 @@ fn list_saved_sessions() -> std::result::Result<Vec<String>, String> {
     Ok(names)
 }
 
+fn pane_rows(cfg: &Config, opts: &vtx_core::options::Options, rows: u16) -> u16 {
+    rows.saturating_sub(u16::from(vtx_core::options::flag(&[opts, &cfg.options], "status")))
+}
+
 fn build_render_msg(session: &Session, cols: u16, total_rows: u16, cfg: &Config) -> ServerMsg {
     build_render_msg_scrolled(session, cols, total_rows, 0, cfg, None)
 }
 
 fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scroll_offset: i32, cfg: &Config, anim: Option<&AnimationRegistry>) -> ServerMsg {
-    let pane_area_rows = total_rows.saturating_sub(1);
+    let pane_area_rows = pane_rows(cfg, &session.options, total_rows);
+    let top = u16::from(pane_area_rows != total_rows && cfg.string(Some(&session.options), "status-position") == "top");
     let offset = scroll_offset.max(0) as usize;
     let win = session.active_window();
     let focused_id = win.focused_pane;
@@ -1686,7 +1764,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
                 vec![PaneRender {
                     id: zoomed_id,
                     x: 0,
-                    y: 0,
+                    y: top,
                     cols,
                     rows: pane_area_rows,
                     content,
@@ -1713,7 +1791,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
         };
     }
 
-    let area = Rect { x: 0, y: 0, cols, rows: pane_area_rows };
+    let area = Rect { x: 0, y: top, cols, rows: pane_area_rows };
 
     let rects = win.layout.resolve(area);
     let borders = win.layout.borders(area);
@@ -1756,7 +1834,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
             panes.push(PaneRender {
                 id: *popup_id,
                 x: popup_rect.x,
-                y: popup_rect.y,
+                y: popup_rect.y.saturating_add(top),
                 cols: popup_rect.cols,
                 rows: popup_rect.rows,
                 content: pane.parser.grid.content_cells(),
@@ -1782,7 +1860,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
                 panes.push(PaneRender {
                     id: *pid,
                     x: r.x,
-                    y: r.y,
+                    y: r.y.saturating_add(top),
                     cols: r.cols,
                     rows: r.rows,
                     content: pane.parser.grid.content_cells(),
@@ -1832,12 +1910,16 @@ fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> Sty
     use crate::status;
 
     let status_cfg = &cfg.status_bar;
-    let base = cfg.base_index;
+    let hidden = !vtx_core::options::flag(&[&session.options, &cfg.options], "status");
+    let top = cfg.string(Some(&session.options), "status-position") == "top";
+    let base = cfg.number(Some(&session.options), "base-index");
+    let title = vtx_core::options::flag(&[&session.options, &cfg.options], "set-titles")
+        .then(|| format!("{}: {}", session.name, session.active_window().name).chars().filter(|c| !c.is_control()).collect());
     // A pending message (display-message, run-shell) replaces the bar.
     if let Some((text, until)) = &session.message
         && *until > std::time::Instant::now()
     {
-        return StyledStatus::simple(&format!(" {text}"), (0x1a, 0x1b, 0x26), (0xe0, 0xaf, 0x68));
+        return StyledStatus { top, hidden, title, ..StyledStatus::simple(&format!(" {text}"), (0x1a, 0x1b, 0x26), (0xe0, 0xaf, 0x68)) };
     }
 
     let win = session.active_window();
@@ -1846,7 +1928,7 @@ fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> Sty
         win: session.active_window,
         pane: win.focused_pane,
         base_index: base,
-        pane_base_index: cfg.pane_base_index,
+        pane_base_index: cfg.number(Some(&win.options), "pane-base-index"),
         global: &cfg.options,
         client_prefix,
     };
@@ -1928,7 +2010,12 @@ fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> Sty
             .collect()
     };
 
-    let bar_bg = status_cfg.bg.as_tuple();
+    let apply_style = |style: &str, fg, bg, bold| {
+        format::style_runs(&format!("#[{style}]x"), fg, bg, bold).last()
+            .map_or((fg, bg, bold), |r| (r.fg, r.bg, r.bold))
+    };
+    let bar_style = cfg.string(Some(&session.options), "status-style");
+    let (bar_fg, bar_bg, bar_bold) = apply_style(&bar_style, cfg.status_fg, status_cfg.bg.as_tuple(), false);
     let blend = |a: (u8, u8, u8), b: (u8, u8, u8)| {
         (
             ((a.0 as u16 + b.0 as u16) / 2) as u8,
@@ -1942,13 +2029,13 @@ fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> Sty
         session.windows.iter().enumerate().flat_map(|(i, w)| {
             let is_active = i == session.active_window;
             let wctx = fctx.for_window(i);
+            let opt = |name| w.options.get(name).or_else(|| cfg.options.get(name)).map(ToString::to_string);
+            let standard = || opt("window-status-format").or_else(|| status_cfg.window_format.clone());
             let fmt = if is_active {
-                status_cfg.window_current_format.as_ref().or(status_cfg.window_format.as_ref())
-            } else {
-                status_cfg.window_format.as_ref()
-            };
+                opt("window-status-current-format").or_else(|| status_cfg.window_current_format.clone()).or_else(standard)
+            } else { standard() };
             let label = match fmt {
-                Some(f) => format::expand(&wctx, &format::strftime(f)),
+                Some(f) => format::expand(&wctx, &format::strftime(&f)),
                 None => format!(" {}:{}{} ", i + base, w.name, format::window_flags(session, i)),
             };
             // Active tab gets the configured colours; inactive tabs are
@@ -1965,6 +2052,11 @@ fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> Sty
             } else {
                 (blend(base_fg, bar_bg), blend(base_bg, bar_bg), false)
             };
+            let kind = if w.alerts.bell { "window-status-bell-style" }
+                else if w.alerts.activity { "window-status-activity-style" }
+                else if is_active { "window-status-current-style" }
+                else { "window-status-style" };
+            let (fg, bg, bold) = apply_style(&cfg.string(Some(&w.options), kind), fg, bg, bold);
             styled(&label, fg, bg, bold, Some(format!("select-window-{}", i)))
         }).collect()
     };
@@ -1975,19 +2067,31 @@ fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> Sty
             // Special case: if the segment text is purely #{windows}, expand to per-tab segments
             let trimmed = seg.text.trim();
             if trimmed == "#{windows}" {
-                let tabs = build_window_tabs(seg.fg.as_tuple(), seg.bg.as_tuple(), seg.bold);
+                let (fg, bg, bold) = apply_style(&bar_style, seg.fg.as_tuple(), seg.bg.as_tuple(), seg.bold);
+                let tabs = build_window_tabs(fg, bg, bold);
                 out.extend(tabs);
                 continue;
             }
             if let Some(text) = resolve_text(&seg.text) {
-                out.extend(styled(&text, seg.fg.as_tuple(), seg.bg.as_tuple(), seg.bold, None));
+                let (fg, bg, bold) = apply_style(&bar_style, seg.fg.as_tuple(), seg.bg.as_tuple(), seg.bold);
+                out.extend(styled(&text, fg, bg, bold, None));
             }
         }
         out
     };
 
-    let mut left = build_segments(&status_cfg.left);
-    let right = build_segments(&status_cfg.right);
+    let side = |name: &str, defs: &[vtx_core::lua_config::SegmentDef]| {
+        match session.options.get(name).or_else(|| cfg.options.get(name)) {
+            Some(value) => {
+                let value = value.to_string();
+                if value.trim() == "#{windows}" { return build_window_tabs(bar_fg, bar_bg, bar_bold); }
+                resolve_text(&value).map_or_else(Vec::new, |text| styled(&text, bar_fg, bar_bg, bar_bold, None))
+            }
+            None => build_segments(defs),
+        }
+    };
+    let mut left = side("status-left", &status_cfg.left);
+    let right = side("status-right", &status_cfg.right);
 
     // Add [+] new tab button after the left segments
     left.push(StatusSegment {
@@ -2019,7 +2123,7 @@ fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> Sty
     }
 
     StyledStatus {
-        left,
+        top, hidden, title, left,
         right,
         bg: bar_bg,
     }
@@ -2072,13 +2176,18 @@ fn drain_all_sessions(state: &mut ServerState) -> bool {
     let mut any_output = false;
     let now = std::time::Instant::now();
     let global = &state.config.options;
-    let base = state.config.base_index;
     for session in state.sessions.values_mut() {
+        let base = state.config.number(Some(&session.options), "base-index");
+        let history = state.config.number(Some(&session.options), "history-limit");
         let mut out = AlertOutcome::default();
         for (wi, window) in session.windows.iter_mut().enumerate() {
             let mut activity = false;
             let mut bell = false;
             for pane in window.panes.values_mut() {
+                if history != pane.parser.grid.scrollback_limit {
+                    pane.parser.grid.set_scrollback_limit(history);
+                    any_output = true;
+                }
                 let seq = pane.output_seq;
                 if pane.drain_output() {
                     any_output = true;
@@ -2260,7 +2369,16 @@ fn apply_client_view(st: &ServerState, cs: &mut ClientState, msg: &mut ServerMsg
 fn refresh_window_names(state: &mut ServerState) -> bool {
     let mut changed = false;
     for session in state.sessions.values_mut() {
-        for win in session.windows.iter_mut().filter(|w| w.auto_name) {
+        for win in &mut session.windows {
+            if win.flag(&state.config.options, "allow-rename")
+                && let Some(pane) = win.panes.get(&win.focused_pane)
+                && !pane.parser.grid.title.is_empty()
+            {
+                let name: String = pane.parser.grid.title.chars().filter(|c| !c.is_control()).take(128).collect();
+                if !name.is_empty() && name != win.name { win.name = name; changed = true; }
+                continue;
+            }
+            if !win.auto_name || !win.flag(&state.config.options, "automatic-rename") { continue; }
             if let Some(cmd) = win.panes.get(&win.focused_pane).and_then(|p| p.current_command())
                 && !cmd.is_empty()
                 && cmd != win.name

@@ -236,10 +236,10 @@ fn resolve_pane(st: &ServerState, ctx: Ctx, target: Option<&str>) -> Result<Ctx,
     };
     let s = st.sessions.get(&sid).ok_or("session gone")?;
     let current_win = if sid == ctx.sid { ctx.win } else { s.active_window };
-    let win = find_window(s, win_part, current_win, st.config.base_index)?;
+    let win = find_window(s, win_part, current_win, st.config.number(Some(&s.options), "base-index"))?;
     let w = &s.windows[win];
     let current_pane = if sid == ctx.sid && win == ctx.win { ctx.pane } else { w.focused_pane };
-    let pane = find_pane(w, pane_part.unwrap_or(""), current_pane, s.last_pane, st.config.pane_base_index)?;
+    let pane = find_pane(w, pane_part.unwrap_or(""), current_pane, s.last_pane, st.config.number(Some(&w.options), "pane-base-index"))?;
     Ok(Ctx { sid, win, pane })
 }
 
@@ -249,7 +249,7 @@ fn resolve_window(st: &ServerState, ctx: Ctx, target: Option<&str>) -> Result<Ct
     match target {
         Some(t) if !t.contains(':') && !t.starts_with('%') && !t.starts_with('$') => {
             let s = st.sessions.get(&ctx.sid).ok_or("session gone")?;
-            match find_window(s, t, ctx.win, st.config.base_index) {
+            match find_window(s, t, ctx.win, st.config.number(Some(&s.options), "base-index")) {
                 Ok(win) => Ok(Ctx { sid: ctx.sid, win, pane: s.windows[win].focused_pane }),
                 // Fall back to a session name, as tmux does.
                 Err(e) => match find_session(st, t) {
@@ -282,8 +282,8 @@ pub(super) fn expand(st: &ServerState, ctx: Ctx, fmt: &str) -> String {
         session,
         win: ctx.win,
         pane: ctx.pane,
-        base_index: st.config.base_index,
-        pane_base_index: st.config.pane_base_index,
+        base_index: st.config.number(Some(&session.options), "base-index"),
+        pane_base_index: st.config.number(Some(&session.windows[ctx.win].options), "pane-base-index"),
         global: &st.config.options,
         client_prefix: false,
     };
@@ -411,15 +411,66 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             st.buffers.set(name.as_deref(), &data, false);
             return Ok(());
         }
-        Command::SetOption { global: true, .. } => return set_option(st, None, &cmd),
+        Command::BindKey { table, key, line, repeat } => {
+            vtx_core::bindings::insert(&mut st.tables, table, key, line.clone(), *repeat, false);
+            st.binding_revision = st.binding_revision.wrapping_add(1);
+            return Ok(());
+        }
+        Command::UnbindKey { table, key } => {
+            vtx_core::bindings::remove(&mut st.tables, table, key.as_deref());
+            st.binding_revision = st.binding_revision.wrapping_add(1);
+            return Ok(());
+        }
+        Command::ListKeys { table } => {
+            for (name, entries) in &st.tables {
+                if table.as_ref().is_some_and(|t| t != name) { continue; }
+                for (key, b) in entries {
+                    let repeat = if b.repeat { " -r" } else { "" };
+                    let key = if key == ";" { "';'".into() } else { command::quote(key) };
+                    // Nested separators must remain escaped when copied back
+                    // into the prompt or a config file.
+                    let line = command::tokenize(&b.line).map_or_else(|_| b.line.clone(), |commands| {
+                        commands.iter().map(|argv| argv.iter().map(|arg| if arg == ";" { "';'".into() } else { command::quote(arg) }).collect::<Vec<_>>().join(" "))
+                            .collect::<Vec<_>>().join(r" \; ")
+                    });
+                    out.output.push(format!("bind-key{repeat} -T {} {key} {line}", command::quote(name)));
+                }
+            }
+            return Ok(());
+        }
+        Command::SetOption(change) if change.global || change.server || vtx_core::options::find(&change.name).is_some_and(|d| d.scope == vtx_core::options::Scope::Server) => {
+            return set_option(st, None, change, out);
+        }
+        Command::ShowOptions { name, global, window, server, value_only, target } => {
+            use vtx_core::options::{self, Scope};
+            let scope = if *server { Scope::Server } else if *window { Scope::Window } else if let Some(name) = name {
+                options::find(name).ok_or_else(|| format!("unknown option: {name}"))?.scope
+            } else { Scope::Session };
+            let ctx = if *global || scope == Scope::Server { None } else {
+                Some(resolve_window(st, default_ctx(st, cs)?, target.as_deref())?)
+            };
+            for def in options::OPTIONS.iter().filter(|d| d.scope == scope && name.as_ref().is_none_or(|n| n == d.name)) {
+                let local = ctx.map(|c| match scope {
+                    Scope::Window => &st.sessions[&c.sid].windows[c.win].options,
+                    _ => &st.sessions[&c.sid].options,
+                });
+                let v = st.config.option(local, def.name).expect("known option");
+                out.output.push(if *value_only { v.to_string() } else { format!("{} {}", def.name, command::quote(&v.to_string())) });
+            }
+            if name.is_some() && out.output.is_empty() { return Err("unknown option in this scope".into()); }
+            return Ok(());
+        }
         _ => {}
     }
 
     let ctx = default_ctx(st, cs)?;
-    let shell = st.config.default_shell.clone();
+    let session_options = &st.sessions[&ctx.sid].options;
+    let shell = st.config.string(Some(session_options), "default-shell");
+    let default_command = st.config.string(Some(session_options), "default-command");
+    let default_command = (!default_command.is_empty()).then_some(default_command);
 
     match cmd {
-        Command::SetOption { .. } => set_option(st, Some(ctx), &cmd)?,
+        Command::SetOption(change) => set_option(st, Some(ctx), &change, out)?,
         Command::SplitWindow { horizontal, detached, cwd, command, target } => {
             let t = resolve_pane(st, ctx, target.as_deref())?;
             let cwd = match cwd {
@@ -435,7 +486,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             };
             let (nc, nr) = if horizontal { (pc / 2, pr) } else { (pc, pr / 2) };
             let new_id = s.alloc_pane_id();
-            let p = Pane::spawn_with(new_id, nc.max(1), nr.max(1), &shell, cwd.as_deref(), command.as_deref())
+            let p = Pane::spawn_with(new_id, nc.max(1), nr.max(1), &shell, cwd.as_deref(), command.as_deref().or(default_command.as_deref()))
                 .map_err(|e| e.to_string())?;
             let w = &mut s.windows[t.win];
             w.zoomed_pane = None;
@@ -457,7 +508,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             let s = st.sessions.get_mut(&ctx.sid).ok_or("session gone")?;
             let (cols, rows) = s.area;
             let new_id = s.alloc_pane_id();
-            let p = Pane::spawn_with(new_id, cols, rows, &shell, cwd.as_deref(), command.as_deref())
+            let p = Pane::spawn_with(new_id, cols, rows, &shell, cwd.as_deref(), command.as_deref().or(default_command.as_deref()))
                 .map_err(|e| e.to_string())?;
             let default_name = command
                 .as_deref()
@@ -582,8 +633,13 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
         }
         Command::SendKeys { copy_command: true, keys, .. } => {
             let (cmd, arg) = keys.split_first().ok_or("send-keys -X: missing command")?;
-            let arg = (!arg.is_empty()).then(|| arg.join(" "));
-            copy_command(st, cs, cmd, arg.as_deref())?;
+            if arg.is_empty() && matches!(cmd.as_str(), "search-forward" | "search-backward") {
+                if cs.copy.is_none() { return Err("not in copy mode".into()); }
+                out.special = Some(ServerMsg::CopySearch { backward: cmd == "search-backward" });
+            } else {
+                let arg = (!arg.is_empty()).then(|| arg.join(" "));
+                copy_command(st, cs, cmd, arg.as_deref())?;
+            }
         }
         Command::CopyMode { page_up, exit_at_bottom } => {
             let sid = cs.attached_session.ok_or("copy-mode needs an attached client (key binding or prompt)")?;
@@ -624,7 +680,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
         }
         Command::SendPrefix { target } => {
             let t = resolve_pane(st, ctx, target.as_deref())?;
-            let key = st.config.prefix.replace("ctrl-", "C-");
+            let key = st.config.string(Some(&st.sessions[&t.sid].options), "prefix");
             let data = command::key_bytes(&key, false);
             pane_mut(st, t)?.write_input(&data).map_err(|e| e.to_string())?;
         }
@@ -723,7 +779,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
         Command::ListWindows { target } => {
             let sid = resolve_session(st, ctx, target.as_deref())?;
             let s = &st.sessions[&sid];
-            let base = st.config.base_index;
+            let base = st.config.number(Some(&s.options), "base-index");
             out.output = s
                 .windows
                 .iter()
@@ -737,7 +793,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
         Command::ListPanes { target } => {
             let t = resolve_window(st, ctx, target.as_deref())?;
             let w = &st.sessions[&t.sid].windows[t.win];
-            let base = st.config.pane_base_index;
+            let base = st.config.number(Some(&w.options), "pane-base-index");
             out.output = w
                 .layout
                 .pane_ids()
@@ -879,10 +935,11 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             {
                 return Err(format!("duplicate session: {n}"));
             }
-            let (cols, rows) = match cs.attached_session {
-                Some(_) => (cs.cols, cs.rows.saturating_sub(1)),
-                None => st.sessions.get(&ctx.sid).map(|s| s.area).unwrap_or((80, 23)),
-            };
+            let (cols, total_rows) = if cs.attached_session.is_some() { (cs.cols, cs.rows) } else { (80, 24) };
+            let rows = super::pane_rows(&st.config, &Default::default(), total_rows);
+            let shell = st.config.string(None, "default-shell");
+            let configured = st.config.string(None, "default-command");
+            let command = command.or_else(|| (!configured.is_empty()).then_some(configured));
             let cwd = cwd.map(|c| expand(st, ctx, &c));
             while st.sessions.contains_key(&SessionId(st.next_session_id)) {
                 st.next_session_id += 1;
@@ -904,8 +961,13 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 switch_to(st, cs, sid);
             }
         }
-        Command::SwitchClient { target, next, previous, last } => {
+        Command::SwitchClient { target, next, previous, last, table } => {
             let current = cs.attached_session.ok_or("switch-client needs an attached client (key binding or prompt)")?;
+            if let Some(table) = table {
+                if !st.tables.contains_key(&table) { return Err(format!("unknown key table: {table}")); }
+                out.special = Some(ServerMsg::KeyTable { table });
+                if target.is_none() && !next && !previous && !last { return Ok(()); }
+            }
             let mut ids: Vec<SessionId> = st.sessions.keys().copied().collect();
             ids.sort_by_key(|s| s.0);
             let pos = ids.iter().position(|s| *s == current).unwrap_or(0);
@@ -933,7 +995,8 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 out.special = Some(reply);
             }
         }
-        Command::ListCommands
+        Command::BindKey { .. } | Command::UnbindKey { .. } | Command::ListKeys { .. } | Command::ShowOptions { .. }
+        | Command::ListCommands
         | Command::ListSessions
         | Command::KillServer
         | Command::SetBuffer { .. }
@@ -991,41 +1054,37 @@ pub(super) fn copy_command(st: &mut ServerState, cs: &mut ClientState, cmd: &str
 /// `set-option` / `set-window-option` for the options in
 /// `vtx_core::options`: on the target window or session, or globally with
 /// `-g` (`ctx` is None then).
-fn set_option(st: &mut ServerState, ctx: Option<Ctx>, cmd: &Command) -> Result<(), String> {
-    let Command::SetOption { name, value, unset, quiet, target, .. } = cmd else { unreachable!() };
-    let Some(def) = vtx_core::options::find(name) else {
-        return if *quiet { Ok(()) } else { Err(format!("unknown option: {name}")) };
-    };
-    let target = match ctx {
-        Some(ctx) => Some(resolve_window(st, ctx, target.as_deref())?),
-        None => None,
-    };
-    let global = &mut st.config.options;
-    let local = match target {
-        None => None,
-        Some(t) => {
+fn set_option(st: &mut ServerState, ctx: Option<Ctx>, change: &command::SetOption, out: &mut Outcome) -> Result<(), String> {
+    use vtx_core::options::{self, Scope};
+    let mut change_option = || -> Result<(), String> {
+        let def = options::find(&change.name).ok_or_else(|| format!("unknown option: {}", change.name))?;
+        if (change.window && def.scope != Scope::Window) || (change.server && def.scope != Scope::Server) {
+            return Err(format!("option {} does not belong to this scope", change.name));
+        }
+        if let Some(ctx) = ctx {
+            let t = resolve_window(st, ctx, change.target.as_deref())?;
             let s = st.sessions.get_mut(&t.sid).ok_or("session gone")?;
-            Some(match def.scope {
-                vtx_core::options::Scope::Window => &mut s.windows.get_mut(t.win).ok_or("window gone")?.options,
-                vtx_core::options::Scope::Session => &mut s.options,
-            })
+            let local = match def.scope {
+                Scope::Window => &mut s.windows[t.win].options,
+                Scope::Session => &mut s.options,
+                Scope::Server => unreachable!(),
+            };
+            options::update(local, Some(&st.config.options), change)
+        } else {
+            options::update(&mut st.config.options, None, change)
         }
     };
-    match local {
-        None if *unset => global.unset(name),
-        None => {
-            let current = vtx_core::options::lookup(&[global], name).expect("known option");
-            let v = def.parse(value.as_deref(), &current)?;
-            global.set(name, v);
+    match change_option() {
+        Ok(()) => {
+            st.binding_revision = st.binding_revision.wrapping_add(1);
+            if change.name == "mode-keys" && change.value.as_deref() == Some("emacs") && !change.quiet {
+                out.output.push("Emacs copy-mode movement is not implemented; using vi defaults in the copy-mode table".into());
+            }
+            Ok(())
         }
-        Some(o) if *unset => o.unset(name),
-        Some(o) => {
-            let current = vtx_core::options::lookup(&[o, global], name).expect("known option");
-            let v = def.parse(value.as_deref(), &current)?;
-            o.set(name, v);
-        }
+        Err(_) if change.quiet => Ok(()),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 fn switch_to(st: &mut ServerState, cs: &mut ClientState, sid: SessionId) {
@@ -1037,7 +1096,7 @@ fn switch_to(st: &mut ServerState, cs: &mut ClientState, sid: SessionId) {
     cs.attached_session = Some(sid);
     cs.scroll_offset = 0;
     if let Some(s) = st.sessions.get_mut(&sid) {
-        s.area = (cs.cols, cs.rows.saturating_sub(1));
+        s.area = (cs.cols, super::pane_rows(&st.config, &s.options, cs.rows));
         s.reflow_active();
     }
 }
@@ -1143,6 +1202,34 @@ mod tests {
             ServerMsg::CommandResult { error: Some(e), .. } => e,
             other => panic!("{line}: expected error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn live_bindings_and_copy_table() {
+        let (mut st, mut cs) = setup();
+        assert!(ok(&mut st, &mut cs, "list-keys -T prefix").iter().any(|s| s == "bind-key -T prefix c new-window"));
+        ok(&mut st, &mut cs, "unbind -a ; bind -nr M-S-x display-message rebound");
+        assert!(ok(&mut st, &mut cs, "list-keys -T prefix").is_empty());
+        assert_eq!(st.tables["root"]["M-X"].line, "display-message rebound");
+        ok(&mut st, &mut cs, "copy-mode ; bind -T copy-mode-vi y send-keys -X cursor-up");
+        handle_message(&mut st, &mut cs, ClientMsg::CopyKey { key: "y".into() });
+        assert!(cs.copy.is_some());
+        ok(&mut st, &mut cs, "bind -T copy-mode-vi y send-keys -X cancel");
+        handle_message(&mut st, &mut cs, ClientMsg::CopyKey { key: "y".into() });
+        assert!(cs.copy.is_none());
+    }
+
+    #[test]
+    fn show_options_resolves_scope_and_inheritance() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "set -g status-left base ; set -a status-left '-local' ; set -o status-left ignored");
+        assert_eq!(ok(&mut st, &mut cs, "show -v status-left"), ["base-local"]);
+        assert_eq!(ok(&mut st, &mut cs, "show -gv status-left"), ["base"]);
+        ok(&mut st, &mut cs, "setw -t 1 synchronize-panes on ; set -s escape-time 20");
+        assert_eq!(ok(&mut st, &mut cs, "show -w -t 1 synchronize-panes"), ["synchronize-panes on"]);
+        assert_eq!(ok(&mut st, &mut cs, "show -sv escape-time"), ["20"]);
+        ok(&mut st, &mut cs, "set -u status-left");
+        assert_eq!(ok(&mut st, &mut cs, "show -v status-left"), ["base"]);
     }
 
     #[test]

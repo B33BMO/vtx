@@ -335,7 +335,7 @@ impl TtyRenderer {
         }
 
         // Stamp status bar into back buffer (last row)
-        let status_y = rows.saturating_sub(1);
+        let status_y = status.row(rows).unwrap_or(rows);
         let gap_bg = Color::Rgb(status.bg.0, status.bg.1, status.bg.2);
 
         // Fill entire status row with gap bg

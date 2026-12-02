@@ -136,6 +136,7 @@ pub struct LuaConfig {
     pub status_bg: Color,
     pub status_fg: Color,
     pub bindings: Vec<KeyBinding>,
+    pub tables: crate::bindings::Tables,
     pub status_bar: StatusBarConfig,
     pub animations: AnimationConfig,
     /// Number of the first window / first pane (tmux base-index,
@@ -155,6 +156,11 @@ impl Default for LuaConfig {
             status_bg: Color(0x1a, 0x1b, 0x26),  // Tokyo Night bg
             status_fg: Color(0x7a, 0xa2, 0xf7),  // Tokyo Night blue
             bindings: default_bindings(),
+            tables: {
+                let mut tables = crate::bindings::defaults();
+                for binding in default_bindings() { crate::bindings::insert_lua(&mut tables, &binding); }
+                tables
+            },
             status_bar: StatusBarConfig::default(),
             animations: AnimationConfig::default(),
             base_index: 0,
@@ -225,10 +231,9 @@ fn import_tmux_conf(path: &std::path::Path, cfg: &mut LuaConfig) -> Result<(), S
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     let tc = crate::tmux_compat::parse_tmux_conf_str(&source);
-    for w in &tc.warnings {
+    for w in tc.apply_to(cfg) {
         tracing::warn!("{}: {w}", path.display());
     }
-    tc.apply_to(cfg);
     Ok(())
 }
 
@@ -294,7 +299,9 @@ fn eval_lua(source: &str) -> LuaResult<LuaConfig> {
     let bindings_ref = Arc::clone(&cfg);
     let bind_fn = lua.create_function(move |_lua, (modifier, key, action): (String, String, String)| {
         let mut c = bindings_ref.lock().unwrap();
-        c.bindings.push(KeyBinding { modifier, key, action });
+        let binding = KeyBinding { modifier, key, action };
+        crate::bindings::insert_lua(&mut c.tables, &binding);
+        c.bindings.push(binding);
         Ok(())
     })?;
     vtx.set("bind", bind_fn)?;
@@ -335,17 +342,20 @@ fn eval_lua(source: &str) -> LuaResult<LuaConfig> {
                 "prefix" => {
                     if let LuaValue::String(s) = value {
                         c.prefix = s.to_string_lossy().to_string();
+                        c.options.unset("prefix");
                     }
                 }
                 "shell" => {
                     if let LuaValue::String(s) = value {
                         c.shell = s.to_string_lossy().to_string();
+                        c.options.unset("default-shell");
                     }
                 }
                 "scrollback" => {
                     if let LuaValue::Integer(n) = value {
-                        if n > 0 {
+                        if (0..=1_000_000).contains(&n) {
                             c.scrollback = n as usize;
+                            c.options.unset("history-limit");
                         }
                     }
                 }
@@ -727,13 +737,13 @@ mod tests {
         std::fs::write(&conf, "set -g prefix C-b\nbind g new-window -n git lazygit\n").unwrap();
 
         let cfg = load_from_str(&format!("vtx.tmux_conf({:?})\nvtx.shell = '/bin/fish'", conf.to_str().unwrap())).unwrap();
-        assert_eq!(cfg.prefix, "ctrl-b");
+        assert_eq!(cfg.options.get("prefix").unwrap().to_string(), "C-b");
         assert_eq!(cfg.shell, "/bin/fish");
-        assert!(cfg.bindings.iter().any(|b| b.key == "g" && b.action == "new-window -n git lazygit"));
+        assert_eq!(cfg.tables["prefix"]["g"].line, "new-window -n git lazygit");
 
         // source-file on a non-.lua path reads it as tmux.conf.
         let cfg = load_from_path(&conf).unwrap();
-        assert_eq!(cfg.prefix, "ctrl-b");
+        assert_eq!(cfg.options.get("prefix").unwrap().to_string(), "C-b");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
