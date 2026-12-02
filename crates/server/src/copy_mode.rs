@@ -7,11 +7,12 @@
 //! evicted.
 //!
 //! Commands use tmux's `send-keys -X` names (`cursor-up`, `begin-selection`,
-//! `search-forward`, ...); [`vi_key`] maps keys to them.
+//! `search-forward`, ...); the server maps keys to them through the
+//! `copy-mode-vi` / `copy-mode` key tables.
 
 use unicode_width::UnicodeWidthChar;
 use vtx_core::PaneId;
-use vtx_core::cell::{Attr, Cell};
+use vtx_core::cell::{Attr, Cell, Color};
 use vtx_terminal::Grid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,7 +56,21 @@ pub struct CopyMode {
     exit_at_bottom: bool,
     rows: usize,
     cols: usize,
+    /// Repeat count typed before a command (`5j`); 0 when none.
+    count: u32,
 }
+
+/// Commands a repeat count applies to; anything else runs once.
+const REPEATABLE: &[&str] = &[
+    "cursor-left", "cursor-right", "cursor-up", "cursor-down", "next-word", "next-word-end", "previous-word",
+    "scroll-up", "scroll-down", "page-up", "page-down", "halfpage-up", "halfpage-down",
+    "search-forward", "search-backward", "search-again", "search-reverse",
+];
+
+/// Search-match colours (tmux's copy-mode-match-style and
+/// copy-mode-current-match-style defaults).
+const MATCH: (Color, Color) = (Color::Indexed(0), Color::Indexed(6));
+const CURRENT_MATCH: (Color, Color) = (Color::Indexed(0), Color::Indexed(5));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
@@ -109,7 +124,50 @@ impl CopyMode {
             exit_at_bottom,
             rows,
             cols,
+            count: 0,
         }
+    }
+
+    /// Add a digit to the pending repeat count. A leading 0 isn't a count
+    /// (it's start-of-line), so this returns false for it.
+    pub fn push_count(&mut self, digit: u32) -> bool {
+        if digit == 0 && self.count == 0 {
+            return false;
+        }
+        self.count = (self.count.saturating_mul(10).saturating_add(digit)).min(99_999);
+        true
+    }
+
+    pub fn has_count(&self) -> bool {
+        self.count > 0
+    }
+
+    /// Take the pending repeat count (at least 1).
+    pub fn take_count(&mut self) -> u32 {
+        std::mem::take(&mut self.count).max(1)
+    }
+
+    /// Move the cursor to a position in the view (a mouse click).
+    pub fn mouse_to(&mut self, g: &Grid, col: u16, row: u16) {
+        self.sync(g);
+        let row = (row as usize).min(self.rows - 1);
+        self.cursor = Pos { line: self.top + row as u64, col: (col as usize).min(self.cols - 1) };
+        self.want_col = self.cursor.col;
+        self.clamp(g);
+    }
+
+    /// Run a command `n` times if it's a motion, otherwise once. Stops early
+    /// when a run doesn't simply stay in copy mode (exit, copy, not found).
+    pub fn apply_n(&mut self, g: &Grid, cmd: &str, arg: Option<&str>, n: u32) -> Result<Outcome, String> {
+        let n = if REPEATABLE.contains(&cmd) { n.max(1) } else { 1 };
+        let mut outcome = Outcome::Stay;
+        for _ in 0..n {
+            outcome = self.apply(g, cmd, arg)?;
+            if outcome != Outcome::Stay {
+                break;
+            }
+        }
+        Ok(outcome)
     }
 
     fn first(&self, g: &Grid) -> u64 {
@@ -285,33 +343,40 @@ impl CopyMode {
 
     /// Find `query` from the cursor in the given direction, wrapping around.
     /// Case-insensitive unless the query has an uppercase letter.
+    /// Matches of `query` on `line` as column ranges `[start, end)`.
+    /// Case-insensitive unless the query has an uppercase letter.
+    fn line_matches(&self, g: &Grid, line: u64, query: &str) -> Vec<(usize, usize)> {
+        let fold = !query.chars().any(char::is_uppercase);
+        let norm = |s: &str| if fold { s.to_lowercase() } else { s.to_string() };
+        let needle: Vec<char> = norm(query).chars().collect();
+        let cols = columns(self.line(g, line));
+        // Map string positions back to columns (spacers are skipped).
+        let (chars, col_of): (Vec<char>, Vec<usize>) =
+            cols.iter().enumerate().filter(|(_, c)| **c != '\0').map(|(i, c)| (*c, i)).unzip();
+        let hay: Vec<char> = norm(&chars.iter().collect::<String>()).chars().collect();
+        if needle.is_empty() || hay.len() != chars.len() || needle.len() > hay.len() {
+            return Vec::new(); // case folding changed lengths: skip
+        }
+        (0..=hay.len() - needle.len())
+            .filter(|i| hay[*i..*i + needle.len()] == needle[..])
+            .map(|i| {
+                // End after the last char, including a wide char's spacer.
+                let mut end = col_of[i + needle.len() - 1] + 1;
+                while cols.get(end) == Some(&'\0') {
+                    end += 1;
+                }
+                (col_of[i], end)
+            })
+            .collect()
+    }
+
     fn search(&mut self, g: &Grid, query: &str, forward: bool) -> bool {
         if query.is_empty() {
             return false;
         }
-        let fold = !query.chars().any(char::is_uppercase);
-        let norm = |s: &str| if fold { s.to_lowercase() } else { s.to_string() };
-        let needle: Vec<char> = norm(query).chars().collect();
         let (first, last) = (self.first(g), self.last(g));
         let total = last - first + 1;
-        let find_in = |line: u64| -> Vec<usize> {
-            let cols = columns(self.line(g, line));
-            // Map string positions back to columns (spacers are skipped).
-            let (chars, col_of): (Vec<char>, Vec<usize>) = cols
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| **c != '\0')
-                .map(|(i, c)| (*c, i))
-                .unzip();
-            let hay: Vec<char> = norm(&chars.iter().collect::<String>()).chars().collect();
-            if hay.len() != chars.len() || needle.len() > hay.len() {
-                return Vec::new(); // case folding changed lengths: skip
-            }
-            (0..=hay.len() - needle.len())
-                .filter(|i| hay[*i..*i + needle.len()] == needle[..])
-                .map(|i| col_of[i])
-                .collect()
-        };
+        let find_in = |line: u64| -> Vec<usize> { self.line_matches(g, line, query).into_iter().map(|(s, _)| s).collect() };
         for step in 0..=total {
             let line = if forward {
                 first + (self.cursor.line - first + step) % total
@@ -540,6 +605,19 @@ impl CopyMode {
                     Vec::new()
                 };
                 row.resize(self.cols, Cell::default());
+                if let Some((query, _)) = &self.last_search
+                    && line <= self.last(g)
+                {
+                    for (start, end) in self.line_matches(g, line, query) {
+                        let current = line == self.cursor.line && start == self.cursor.col;
+                        let (fg, bg) = if current { CURRENT_MATCH } else { MATCH };
+                        for cell in row.iter_mut().take(end.min(self.cols)).skip(start) {
+                            cell.fg = fg;
+                            cell.bg = bg;
+                            cell.attr.remove(Attr::REVERSE);
+                        }
+                    }
+                }
                 if self.anchor.is_some() {
                     for (col, cell) in row.iter_mut().enumerate() {
                         if self.selected(line, col) {
@@ -566,49 +644,9 @@ impl CopyMode {
             (true, SelKind::Line) => " V-LINE",
             (true, SelKind::Rect) => " V-BLOCK",
         };
-        format!("[COPY{sel} {up}/{}]", g.history_len() - g.rows as usize)
+        let count = if self.count > 0 { format!(" (repeat: {})", self.count) } else { String::new() };
+        format!("[COPY{sel}{count} {up}/{}]", g.history_len() - g.rows as usize)
     }
-}
-
-/// vi-style copy-mode key → `send-keys -X` command and argument.
-pub fn vi_key(key: &str) -> Option<(&'static str, Option<&'static str>)> {
-    Some(match key {
-        "h" | "Left" => ("cursor-left", None),
-        "j" | "Down" => ("cursor-down", None),
-        "k" | "Up" => ("cursor-up", None),
-        "l" | "Right" => ("cursor-right", None),
-        "w" => ("next-word", None),
-        "e" => ("next-word-end", None),
-        "b" => ("previous-word", None),
-        "0" | "Home" => ("start-of-line", None),
-        "^" => ("back-to-indentation", None),
-        "$" | "End" => ("end-of-line", None),
-        "g" => ("history-top", None),
-        "G" => ("history-bottom", None),
-        "H" => ("top-line", None),
-        "M" => ("middle-line", None),
-        "L" => ("bottom-line", None),
-        "C-u" => ("halfpage-up", None),
-        "C-d" => ("halfpage-down", None),
-        "C-b" | "PPage" => ("page-up", None),
-        "C-f" | "NPage" => ("page-down", None),
-        "C-y" => ("scroll-up", None),
-        "C-e" => ("scroll-down", None),
-        "WheelUpPane" => ("scroll-up", Some("3")),
-        "WheelDownPane" => ("scroll-down", Some("3")),
-        "v" => ("toggle-selection", None),
-        "Space" => ("begin-selection", None),
-        "V" => ("select-line", None),
-        "C-v" => ("rectangle-toggle", None),
-        "o" => ("other-end", None),
-        "y" | "Enter" => ("copy-selection-and-cancel", None),
-        "Y" => ("copy-line", None),
-        "n" => ("search-again", None),
-        "N" => ("search-reverse", None),
-        "Escape" => ("clear-or-cancel", None),
-        "q" | "C-c" => ("cancel", None),
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
@@ -715,6 +753,56 @@ mod tests {
         assert!(c.view(g).iter().flatten().any(|cell| cell.attr.contains(Attr::REVERSE)));
         // -e: scrolling back to the bottom leaves copy mode.
         assert_eq!(cmd(&mut c, g, "page-down"), Outcome::Exit);
+    }
+
+    #[test]
+    fn repeat_counts_apply_to_motions_only() {
+        let p = pane(&["1", "2", "3", "4", "5", "6"]);
+        let g = &p.grid;
+        let mut c = CopyMode::new(PaneId(0), g, false);
+        cmd(&mut c, g, "history-bottom");
+        assert!(!c.push_count(0), "a leading 0 is start-of-line");
+        assert!(c.push_count(1) && c.push_count(0));
+        assert!(c.indicator(g).contains("(repeat: 10)"));
+        assert_eq!(c.take_count(), 10);
+        assert_eq!(c.take_count(), 1, "the count is used up");
+        c.apply_n(g, "cursor-up", None, 4).unwrap();
+        cmd(&mut c, g, "begin-selection");
+        c.apply_n(g, "cursor-down", None, 2).unwrap();
+        assert_eq!(c.selection_text(g).unwrap(), "2\n3\n4");
+        // Non-motions run once: a second copy would report "no selection".
+        assert!(matches!(c.apply_n(g, "copy-selection", None, 3).unwrap(), Outcome::Copy { .. }));
+    }
+
+    #[test]
+    fn search_matches_are_highlighted() {
+        let p = pane(&["foo bar", "x foo", "世界foo"]);
+        let g = &p.grid;
+        let mut c = CopyMode::new(PaneId(0), g, false);
+        c.apply(g, "search-backward", Some("FOO".to_lowercase().as_str())).unwrap();
+        let view = c.view(g);
+        let marked = |row: &Vec<Cell>| row.iter().enumerate().filter(|(_, c)| c.bg != Color::Default).map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(marked(&view[0]), [0, 1, 2]);
+        assert_eq!(marked(&view[1]), [2, 3, 4]);
+        // Wide chars take two columns, so the match starts at column 4.
+        assert_eq!(marked(&view[2]), [4, 5, 6]);
+        // The match under the cursor gets the current-match colour.
+        let (cx, cy) = c.cursor_in_view();
+        assert_eq!(view[cy as usize][cx as usize].bg, CURRENT_MATCH.1);
+        assert_eq!(view[0][0].bg, MATCH.1);
+    }
+
+    #[test]
+    fn mouse_moves_the_cursor_within_the_view() {
+        let p = pane(&["abc", "def", "ghi", "jkl"]);
+        let g = &p.grid;
+        let mut c = CopyMode::new(PaneId(0), g, false);
+        c.mouse_to(g, 1, 0);
+        cmd(&mut c, g, "begin-selection");
+        c.mouse_to(g, 2, 1);
+        assert_eq!(c.selection_text(g).unwrap(), "ef\nghi");
+        c.mouse_to(g, 99, 99);
+        assert_eq!(c.cursor_in_view(), (9, 2));
     }
 
     #[test]

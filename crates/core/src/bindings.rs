@@ -94,6 +94,31 @@ pub fn defaults() -> Tables {
         insert(&mut tables, "root", key, line.into(), false, true);
     }
     for n in 1..=9 { insert(&mut tables, "root", &format!("M-{n}"), format!("select-window-index {}", n - 1), false, true); }
+    // Mouse in copy mode (both tables): press clears, dragging selects,
+    // releasing copies and leaves, as in tmux.
+    for table in ["copy-mode-vi", "copy-mode"] {
+        for (key, action) in [
+            ("MouseDown1Pane", "clear-selection"), ("MouseDrag1Pane", "begin-selection"),
+            ("MouseDragEnd1Pane", "copy-selection-and-cancel"),
+        ] {
+            insert(&mut tables, table, key, format!("send-keys -X {action}"), false, false);
+        }
+    }
+    // emacs-style copy mode (`mode-keys emacs`).
+    for (keys, action) in [
+        ("C-b Left", "cursor-left"), ("C-f Right", "cursor-right"), ("C-p Up", "cursor-up"), ("C-n Down", "cursor-down"),
+        ("C-a Home", "start-of-line"), ("C-e End", "end-of-line"), ("M-m", "back-to-indentation"),
+        ("M-f", "next-word-end"), ("M-b", "previous-word"), ("C-v NPage", "page-down"), ("M-v PPage", "page-up"),
+        ("M-<", "history-top"), ("M->", "history-bottom"), ("M-r", "middle-line"), ("C-Up", "scroll-up"),
+        ("C-Down", "scroll-down"), ("WheelUpPane", "scroll-up 3"), ("WheelDownPane", "scroll-down 3"),
+        ("C-Space", "begin-selection"), ("C-g", "clear-selection"), ("R", "rectangle-toggle"),
+        ("M-w C-w", "copy-selection-and-cancel"), ("n", "search-again"), ("N", "search-reverse"),
+        ("C-s", "search-forward"), ("C-r", "search-backward"), ("q Escape C-c", "cancel"),
+    ] {
+        for key in keys.split_whitespace() {
+            insert(&mut tables, "copy-mode", key, format!("send-keys -X {action}"), false, false);
+        }
+    }
     for (keys, action) in [
         ("h Left", "cursor-left"), ("j Down", "cursor-down"), ("k Up", "cursor-up"), ("l Right", "cursor-right"),
         ("w", "next-word"), ("e", "next-word-end"), ("b", "previous-word"), ("0 Home", "start-of-line"),
@@ -107,9 +132,7 @@ pub fn defaults() -> Tables {
         ("/", "search-forward"), ("?", "search-backward"),
     ] {
         for key in keys.split_whitespace() {
-            for table in ["copy-mode-vi", "copy-mode"] {
-                insert(&mut tables, table, key, format!("send-keys -X {action}"), false, false);
-            }
+            insert(&mut tables, "copy-mode-vi", key, format!("send-keys -X {action}"), false, false);
         }
     }
     tables

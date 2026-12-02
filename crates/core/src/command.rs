@@ -254,7 +254,7 @@ pub enum Command {
     SelectLayout { preset: Option<LayoutPreset>, next: bool },
     /// With `copy_command` (`-X`), `keys` is a copy-mode command and its
     /// argument (`send-keys -X search-forward foo`).
-    SendKeys { target: Option<String>, literal: bool, copy_command: bool, keys: Vec<String> },
+    SendKeys { target: Option<String>, literal: bool, copy_command: bool, keys: Vec<String>, repeat: Option<u32> },
     /// Enter copy mode; `-u` scrolls up a page, `-e` exits at the bottom.
     CopyMode { page_up: bool, exit_at_bottom: bool },
     SendPrefix { target: Option<String> },
@@ -276,7 +276,7 @@ pub enum Command {
     LoadBuffer { name: Option<String>, path: String },
     BreakPane { detached: bool, name: Option<String>, source: Option<String> },
     JoinPane { horizontal: bool, detached: bool, source: Option<String>, target: Option<String> },
-    MoveWindow { source: Option<String>, target: Option<String> },
+    MoveWindow { source: Option<String>, target: Option<String>, renumber: bool },
     SwapWindow { source: Option<String>, target: Option<String> },
     NewSession { name: Option<String>, detached: bool, window_name: Option<String>, cwd: Option<String>, command: Option<String> },
     SwitchClient { target: Option<String>, next: bool, previous: bool, last: bool, table: Option<String> },
@@ -346,7 +346,7 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("list-panes", &["lsp"], "[-t target-window]"),
     ("list-sessions", &["ls"], ""),
     ("list-windows", &["lsw"], "[-t target-session]"),
-    ("move-window", &["movew"], "[-s src-window] [-t dst-window]"),
+    ("move-window", &["movew"], "[-r] [-s src-window] [-t dst-window]"),
     ("new-session", &["new"], "[-d] [-s name] [-n window-name] [-c dir] [command]"),
     ("new-window", &["neww"], "[-d] [-n name] [-c dir] [command]"),
     ("next-layout", &["nextl"], ""),
@@ -362,7 +362,7 @@ pub const COMMANDS: &[(&str, &[&str], &str)] = &[
     ("select-layout", &["selectl"], "[-n] [layout-name]"),
     ("select-pane", &["selectp"], "[-LRUDl] [-t target-pane]"),
     ("select-window", &["selectw"], "[-lnp] [-t target-window]"),
-    ("send-keys", &["send"], "[-lX] [-t target-pane] key ..."),
+    ("send-keys", &["send"], "[-lX] [-N count] [-t target-pane] key ..."),
     ("send-prefix", &[], "[-t target-pane]"),
     ("set-buffer", &["setb"], "[-a] [-b buffer-name] [-n new-name] data"),
     ("set-option", &["set"], "[-agoqsuw] [-t target] option [value]"),
@@ -468,7 +468,11 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
         "next-layout" => Command::SelectLayout { preset: None, next: true },
         "send-keys" => {
             let a = p("lRMHX", "tN")?;
-            Command::SendKeys { target: a.value('t'), literal: a.has('l'), copy_command: a.has('X'), keys: a.positional }
+            let repeat = match a.value('N') {
+                Some(n) => Some(n.parse::<u32>().map_err(|_| format!("send-keys -N: bad count: {n}"))?),
+                None => None,
+            };
+            Command::SendKeys { target: a.value('t'), literal: a.has('l'), copy_command: a.has('X'), keys: a.positional, repeat }
         }
         "send-prefix" => Command::SendPrefix { target: p("2", "t")?.value('t') },
         "display-message" => {
@@ -522,7 +526,7 @@ pub fn parse_argv(argv: &[String]) -> Result<Command, String> {
         }
         "move-window" => {
             let a = p("abdkr", "st")?;
-            Command::MoveWindow { source: a.value('s'), target: a.value('t') }
+            Command::MoveWindow { source: a.value('s'), target: a.value('t'), renumber: a.has('r') }
         }
         "swap-window" => {
             let a = p("d", "st")?;

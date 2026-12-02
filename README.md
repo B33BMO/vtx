@@ -39,7 +39,7 @@ If you're comfortable with tmux, you'll feel at home. If you've been frustrated 
 | **Status Bar** | Fully composable Lua-driven segments with per-segment fg/bg/bold, powerline separators, template variables (git, cpu, mem, time, cwd), tmux formats and `#[...]` styles, clickable regions |
 | **Configuration** | Lua config (`~/.config/vtx/config.lua`), hot-reload (prefix+R or `vtx source`), tmux.conf import, 8 built-in themes |
 | **Rendering** | Double-buffered diff-only TTY renderer, optional GPU renderer (wgpu + winit), truecolor, unicode |
-| **Copy & Search** | Vim-style copy mode over the full history: word motions, char/line/rectangle selection, `/` `?` `n` `N` search, wrapped lines rejoined, copies to paste buffers and the system clipboard |
+| **Copy & Search** | Vim- or emacs-style copy mode over the full history: word motions, repeat counts (`5j`), char/line/rectangle selection, mouse drag-select, `/` `?` `n` `N` search with every match highlighted, wrapped lines rejoined, copies to paste buffers and the system clipboard |
 | **Plugins** | Lua and WASM plugins, auto-loaded from `~/.config/vtx/plugins/`, hook system for lifecycle events, custom commands |
 | **Session Persistence** | Auto-save on detach, manual save/restore (`vtx resurrect`), preserves window layout and pane working directories |
 | **SSH Panes** | `vtx ssh user@host` opens SSH directly in a pane |
@@ -200,14 +200,14 @@ When you run `vtx <command>` from inside a pane, vtx works out which pane you ty
 | `resize-pane` (`resizep`) | `-L/-R/-U/-D [amount]`, `-Z` zoom, `-t pane` |
 | `swap-pane` (`swapp`) | `-U/-D/-L/-R` |
 | `select-layout` (`selectl`) / `next-layout` | `even-horizontal`, `even-vertical`, `main-vertical`, `main-horizontal`, `tiled` |
-| `send-keys` (`send`) | `-t pane`, `-l` literal, keys like `Enter`, `C-c`, `M-x`, `Up`, `F5`; `-X cmd` runs a copy-mode command |
+| `send-keys` (`send`) | `-t pane`, `-l` literal, keys like `Enter`, `C-c`, `M-x`, `Up`, `F5`; `-X cmd` runs a copy-mode command, `-N count` repeats it |
 | `display-message` (`display`) | `-p` print instead of showing in the status bar, `-t pane` |
 | `run-shell` (`run`) | `-b` background; last line of output shows in the status bar |
 | `display-popup` (`popup`) | `[command]`, `-C` close |
 | `respawn-pane` (`respawnp`) | `-t pane` |
 | `break-pane` (`breakp`) | `-d`, `-n name`, `-s pane`: move a pane into its own window |
 | `join-pane` (`joinp`, `move-pane`) | `-h/-v`, `-d`, `-s pane`, `-t pane`: move a pane next to another, across windows or sessions |
-| `move-window` (`movew`) / `swap-window` (`swapw`) | `-s window`, `-t window` (`-t other:` moves to another session) |
+| `move-window` (`movew`) / `swap-window` (`swapw`) | `-s window`, `-t window` (`-t other:` moves to another session); `move-window -r` closes numbering gaps |
 | `new-session` (`new`) | `-d`, `-s name`, `-n window-name`, `-c dir`, `[command]` |
 | `switch-client` (`switchc`) | `-t session[:window]`, `-n` / `-p` / `-l`, `-T key-table` |
 | `send-prefix` | send the prefix key to the pane |
@@ -263,13 +263,14 @@ Options are set with `set-option` / `set-window-option` (`set` / `setw`), from t
 | `default-shell` / `default-command` | session | `$SHELL` or `/bin/sh` / empty | Shell and optional command for new panes. |
 | `automatic-rename` / `allow-rename` | window | `on` / `off` | Follow the running program or allow a pane's OSC title to name the tab. |
 | `set-titles` | session | `off` | Set the outer terminal or window title to `session: window`. |
-| `mode-keys` | window | `vi` | Choose `copy-mode-vi` or `copy-mode`; Emacs mode currently uses vi defaults in the latter table. |
+| `mode-keys` | window | `vi` | `vi` uses the `copy-mode-vi` key table, `emacs` the `copy-mode` table (emacs defaults: `C-f` `C-b` `C-n` `C-p`, `M-f` `M-b`, `C-v` `M-v`, `M-<` `M->`, `C-Space` to select, `M-w` to copy, `C-s` `C-r` to search, `q` to leave). |
 | `status-left` / `status-right` | session | theme | Replace the theme's status segments on either side with a tmux format string. |
 | `window-status-format` / `window-status-current-format` | window | theme | Format a tab or the current tab. |
 | `status-style` | session | theme | Status bar colors and weight, e.g. `fg=white,bg=red,bold`. |
 | `window-status-style` / `window-status-current-style` | window | theme | Style normal and selected tabs. |
 | `window-status-activity-style` / `window-status-bell-style` | window | theme | Override alert tab colors. |
-| `escape-time` / `renumber-windows` | server / session | `10` / `on` | Accepted for config compatibility. Terminal escape decoding and compact window numbering are unchanged. |
+| `escape-time` | server | `10` | Milliseconds a lone Escape waits for another key; within that window the pair is read as Meta+key (how terminals send Alt). `0` never joins them. Applies to the terminal client. |
+| `renumber-windows` | session | `on` | Renumber windows to close the gap when one closes. With `off`, the remaining windows keep their numbers, and targets and the status bar use them. |
 
 Session and window overrides are included in session saves; global options are not.
 
@@ -377,8 +378,10 @@ Copy mode browses the focused pane's whole history (scrollback and screen) with 
 | `n` / `N` | Repeat the search / repeat it the other way |
 | `Esc` | Clear the selection, or leave if there isn't one |
 | `q` | Leave copy mode |
+| `1`-`9` | Repeat count for the next motion or search (`5j`, `3w`, `2n`); the status bar shows it |
+| Mouse | Drag to select; releasing copies and leaves. Dragging past the top or bottom edge scrolls |
 
-Copies go to a [paste buffer](#commands) and to your system clipboard (OSC 52, which also works over SSH). `prefix /` jumps straight into a search. The status bar shows `[COPY lines-up/history]`, plus `VISUAL` / `V-LINE` / `V-BLOCK` while selecting. Every action is also a command (`send-keys -X cursor-up`, `send-keys -X search-backward error`), and `copy-mode -u` starts a page up.
+Copies go to a [paste buffer](#commands) and to your system clipboard (OSC 52, which also works over SSH). `prefix /` jumps straight into a search. After a search, every match on screen is highlighted (the one under the cursor in a second colour) until you leave copy mode. The status bar shows `[COPY lines-up/history]`, plus `VISUAL` / `V-LINE` / `V-BLOCK` while selecting. With `mode-keys emacs` the `copy-mode` table's emacs keys apply instead (see [options](#options)). The mouse keys are bindable like any other (`MouseDown1Pane`, `MouseDrag1Pane`, `MouseDragEnd1Pane`, `MouseUp1Pane`). Every action is also a command (`send-keys -X cursor-up`, `send-keys -X search-backward error`), and `copy-mode -u` starts a page up.
 
 ### Mouse
 

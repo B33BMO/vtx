@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use vtx_core::PaneId;
 use vtx_core::ipc::{BufferInfo, ClientMsg, InputModes, MouseMode, PaneRender, ServerMsg, StatusSegment, StyledStatus};
 use vtx_core::overlay::{ListOverlay, OverlayRow};
@@ -80,6 +80,12 @@ pub struct ClientState {
     /// Pane that received a forwarded mouse press; it keeps getting drag and
     /// release events until the button comes up, even off its edges.
     mouse_capture: Option<PaneId>,
+    /// Copy-mode mouse drag: Some(false) after a press, Some(true) once
+    /// the pointer moved with the button held.
+    copy_drag: Option<bool>,
+    /// tmux `escape-time` (ms) from the server; the TTY input reader uses
+    /// it to join Escape + key into Meta+key.
+    pub escape_time: u64,
 }
 
 impl ClientState {
@@ -100,6 +106,8 @@ impl ClientState {
             picker_pending: false,
             message: None,
             mouse_capture: None,
+            copy_drag: None,
+            escape_time: 10,
         }
     }
 
@@ -214,8 +222,9 @@ impl ClientState {
                 self.frame = Some(Frame { panes, focused, borders, status, total_rows });
                 fx.push(Effect::Redraw);
             }
-            ServerMsg::Bindings { tables, prefix, prefix2, repeat_time, mouse } => {
+            ServerMsg::Bindings { tables, prefix, prefix2, repeat_time, mouse, escape_time } => {
                 self.mouse = mouse;
+                self.escape_time = escape_time;
                 self.live_keys = Some(keys::LiveKeys {
                     tables, prefix: vtx_core::bindings::normalize(&prefix), prefix2: vtx_core::bindings::normalize(&prefix2), repeat_time,
                     next_table: None, repeat_until: None,
@@ -347,7 +356,7 @@ impl ClientState {
                 return vec![Effect::Redraw];
             }
             return keys::tmux_key_name(&key)
-                .map(|key| Effect::Send(ClientMsg::CopyKey { key }))
+                .map(|key| Effect::Send(ClientMsg::CopyKey { key, mouse: None }))
                 .into_iter()
                 .collect();
         }
@@ -454,17 +463,56 @@ impl ClientState {
     ///
     /// Returns `None` when the event is left to the front-end (its own
     /// scrollback, selection, focus-on-click, ...).
+    /// Mouse in copy mode: the wheel scrolls, and pressing, dragging and
+    /// releasing the left button in the copy-mode pane send tmux's
+    /// `MouseDown1Pane` / `MouseDrag1Pane` / `MouseDragEnd1Pane` keys with
+    /// the pointer position, so the copy-mode tables decide what they do.
+    fn copy_mouse(&mut self, me: &MouseEvent) -> Vec<Effect> {
+        let copy_key = |key: &str, mouse| Effect::Send(ClientMsg::CopyKey { key: key.into(), mouse });
+        let Some(p) = self.focused_pane() else { return vec![] };
+        let (x, y, cols, rows) = (p.x, p.y, p.cols.max(1), p.rows.max(1));
+        let inside = me.column >= x && me.column < x + cols && me.row >= y && me.row < y + rows;
+        let pos = Some((me.column.saturating_sub(x).min(cols - 1), me.row.saturating_sub(y).min(rows - 1)));
+        match me.kind {
+            MouseEventKind::ScrollUp => vec![copy_key("WheelUpPane", None)],
+            MouseEventKind::ScrollDown => vec![copy_key("WheelDownPane", None)],
+            MouseEventKind::Down(MouseButton::Left) if inside => {
+                self.copy_drag = Some(false);
+                vec![copy_key("MouseDown1Pane", pos)]
+            }
+            MouseEventKind::Drag(MouseButton::Left) => match self.copy_drag {
+                Some(false) => {
+                    self.copy_drag = Some(true);
+                    vec![copy_key("MouseDrag1Pane", pos)]
+                }
+                Some(true) => {
+                    // Dragging past the top or bottom edge scrolls.
+                    let mut fx = Vec::new();
+                    if me.row < y {
+                        fx.push(copy_key("WheelUpPane", None));
+                    } else if me.row >= y + rows {
+                        fx.push(copy_key("WheelDownPane", None));
+                    }
+                    fx.push(copy_key("MouseDragMove1Pane", pos));
+                    fx
+                }
+                None => vec![],
+            },
+            MouseEventKind::Up(MouseButton::Left) => match self.copy_drag.take() {
+                Some(true) => vec![copy_key("MouseDragEnd1Pane", pos)],
+                Some(false) => vec![copy_key("MouseUp1Pane", pos)],
+                None => vec![],
+            },
+            _ => vec![],
+        }
+    }
+
     pub fn on_mouse(&mut self, me: &MouseEvent, bypass: bool) -> Option<Vec<Effect>> {
         if self.has_overlay() {
             return Some(vec![]);
         }
         if self.copy_mode {
-            let key = match me.kind {
-                MouseEventKind::ScrollUp => Some("WheelUpPane"),
-                MouseEventKind::ScrollDown => Some("WheelDownPane"),
-                _ => None,
-            };
-            return Some(key.map(|key| Effect::Send(ClientMsg::CopyKey { key: key.into() })).into_iter().collect());
+            return Some(self.copy_mouse(me));
         }
         let target = if bypass || me.modifiers.contains(KeyModifiers::SHIFT) {
             None
@@ -626,8 +674,8 @@ mod tests {
     fn copy_mode_routes_keys_and_opens_search() {
         let mut s = state();
         render(&mut s, vec![pane(1, 0, InputModes::default())], true, None);
-        assert_eq!(sends(&s.on_key(key('k'))), msgs(&[ClientMsg::CopyKey { key: "k".into() }]));
-        assert_eq!(sends(&s.on_key(ctrl('u'))), msgs(&[ClientMsg::CopyKey { key: "C-u".into() }]));
+        assert_eq!(sends(&s.on_key(key('k'))), msgs(&[ClientMsg::CopyKey { key: "k".into(), mouse: None }]));
+        assert_eq!(sends(&s.on_key(ctrl('u'))), msgs(&[ClientMsg::CopyKey { key: "C-u".into(), mouse: None }]));
         s.on_key(key('/'));
         for c in "foo".chars() {
             s.on_key(key(c));
@@ -677,8 +725,8 @@ mod tests {
         assert_eq!(sends(&s.on_key(key('s'))), msgs(&[ClientMsg::SetPrefix { active: false }, ClientMsg::GetTree]));
         assert!(!s.has_overlay());
         let tree = vec![
-            TreeSession { id: SessionId(0), name: "main".into(), active_window: 0, windows: vec![TreeWindow { name: "a".into(), panes: 1, command: "zsh".into() }] },
-            TreeSession { id: SessionId(1), name: "work".into(), active_window: 0, windows: vec![TreeWindow { name: "b".into(), panes: 1, command: "zsh".into() }] },
+            TreeSession { id: SessionId(0), name: "main".into(), active_window: 0, windows: vec![TreeWindow { name: "a".into(), panes: 1, command: "zsh".into(), number: None }] },
+            TreeSession { id: SessionId(1), name: "work".into(), active_window: 0, windows: vec![TreeWindow { name: "b".into(), panes: 1, command: "zsh".into(), number: None }] },
         ];
         s.on_server_msg(ServerMsg::Tree { sessions: tree, attached: Some(SessionId(0)), base_index: 0 }).unwrap();
         let o = s.overlay().unwrap();
@@ -772,6 +820,40 @@ mod tests {
         // Copy mode turns the wheel into copy-mode keys.
         render(&mut s, vec![pane(1, 0, modes)], true, None);
         let fx = s.on_mouse(&wheel, false).unwrap();
-        assert_eq!(sends(&fx), msgs(&[ClientMsg::CopyKey { key: "WheelDownPane".into() }]));
+        assert_eq!(sends(&fx), msgs(&[ClientMsg::CopyKey { key: "WheelDownPane".into(), mouse: None }]));
+    }
+
+    #[test]
+    fn copy_mode_drag_sends_mouse_keys_with_positions() {
+        let mut s = state();
+        render(&mut s, vec![pane(1, 10, InputModes::default())], true, None);
+        let at = |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+        let key = |k: &str, mouse| ClientMsg::CopyKey { key: k.into(), mouse };
+        // Outside the copy-mode pane a press does nothing.
+        assert_eq!(s.on_mouse(&at(MouseEventKind::Down(MouseButton::Left), 2, 1), false), Some(vec![]));
+        let fx = s.on_mouse(&at(MouseEventKind::Down(MouseButton::Left), 12, 1), false).unwrap();
+        assert_eq!(sends(&fx), msgs(&[key("MouseDown1Pane", Some((2, 1)))]));
+        let fx = s.on_mouse(&at(MouseEventKind::Drag(MouseButton::Left), 13, 1), false).unwrap();
+        assert_eq!(sends(&fx), msgs(&[key("MouseDrag1Pane", Some((3, 1)))]));
+        // Past the bottom edge: scroll, then follow at the clamped row.
+        let fx = s.on_mouse(&at(MouseEventKind::Drag(MouseButton::Left), 14, 9), false).unwrap();
+        assert_eq!(sends(&fx), msgs(&[key("WheelDownPane", None), key("MouseDragMove1Pane", Some((4, 4)))]));
+        let fx = s.on_mouse(&at(MouseEventKind::Up(MouseButton::Left), 14, 3), false).unwrap();
+        assert_eq!(sends(&fx), msgs(&[key("MouseDragEnd1Pane", Some((4, 3)))]));
+        // A click without a drag is MouseUp1Pane.
+        s.on_mouse(&at(MouseEventKind::Down(MouseButton::Left), 11, 0), false);
+        let fx = s.on_mouse(&at(MouseEventKind::Up(MouseButton::Left), 11, 0), false).unwrap();
+        assert_eq!(sends(&fx), msgs(&[key("MouseUp1Pane", Some((1, 0)))]));
+    }
+
+    #[test]
+    fn bindings_carry_escape_time() {
+        let mut s = state();
+        let msg = r#"{"Bindings":{"tables":{},"prefix":"C-b","prefix2":"None","repeat_time":500,"mouse":true}}"#;
+        s.on_server_msg(serde_json::from_str(msg).unwrap()).unwrap();
+        assert_eq!(s.escape_time, 10, "older servers: the default");
+        let msg = r#"{"Bindings":{"tables":{},"prefix":"C-b","prefix2":"None","repeat_time":500,"mouse":true,"escape_time":300}}"#;
+        s.on_server_msg(serde_json::from_str(msg).unwrap()).unwrap();
+        assert_eq!(s.escape_time, 300);
     }
 }

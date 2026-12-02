@@ -11,6 +11,10 @@ pub struct SavedPane {
     pub command: Option<String>,
 }
 
+fn default_escape_time() -> u64 {
+    10
+}
+
 fn default_true() -> bool {
     true
 }
@@ -27,6 +31,10 @@ pub struct SavedWindow {
     pub focused_pane: u32,
     #[serde(default)]
     pub options: crate::options::Options,
+    /// Numbers skipped before this window (gaps left by closing windows
+    /// with `renumber-windows off`).
+    #[serde(default)]
+    pub gap: usize,
 }
 
 /// Full saved session state.
@@ -155,8 +163,14 @@ pub enum ClientMsg {
     /// Ask for the paste buffers (for the buffer chooser).
     GetBuffers,
     /// A key pressed while in copy mode, in tmux key notation (`k`, `C-u`,
-    /// `Escape`, `WheelUpPane`).
-    CopyKey { key: String },
+    /// `Escape`, `WheelUpPane`, `MouseDrag1Pane`). Mouse keys carry the
+    /// pointer position inside the copy-mode pane (col, row); the cursor
+    /// moves there before the key's binding runs.
+    CopyKey {
+        key: String,
+        #[serde(default)]
+        mouse: Option<(u16, u16)>,
+    },
 }
 
 /// Preset layout arrangements that can be cycled through.
@@ -185,7 +199,17 @@ impl LayoutPreset {
 /// Messages sent from server to client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMsg {
-    Bindings { tables: crate::bindings::Tables, prefix: String, prefix2: String, repeat_time: u64, mouse: bool },
+    Bindings {
+        tables: crate::bindings::Tables,
+        prefix: String,
+        prefix2: String,
+        repeat_time: u64,
+        mouse: bool,
+        /// tmux `escape-time` in ms: how long a lone Escape waits for a
+        /// following key before the pair is read as Meta+key.
+        #[serde(default = "default_escape_time")]
+        escape_time: u64,
+    },
     KeyTable { table: String },
     CopySearch { backward: bool },
     SessionReady {
@@ -263,6 +287,10 @@ pub struct TreeWindow {
     pub panes: usize,
     /// Foreground command of the window's focused pane.
     pub command: String,
+    /// The window's number (index plus base-index, or a pinned number when
+    /// `renumber-windows` is off). Older servers omit it.
+    #[serde(default)]
+    pub number: Option<usize>,
 }
 
 /// A single styled segment of the status bar.

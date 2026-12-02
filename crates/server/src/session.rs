@@ -27,6 +27,9 @@ pub struct Window {
     pub options: Options,
     /// Activity/bell/silence alert state.
     pub alerts: WindowAlerts,
+    /// Window numbers skipped before this one: closing a window leaves a
+    /// gap here so the others keep their numbers (`renumber-windows off`).
+    pub gap: usize,
 }
 
 /// Alerts raised on a window while it isn't the active one (tmux's
@@ -146,6 +149,7 @@ impl Session {
             current_preset: None,
             options: Default::default(),
             alerts: Default::default(),
+            gap: 0,
             auto_name: true,
         };
 
@@ -273,6 +277,41 @@ impl Session {
         win
     }
 
+    /// Window numbers as shown and targeted: index plus `base`, plus any gaps.
+    pub fn window_numbers(&self, base: usize) -> Vec<usize> {
+        let mut n = base;
+        self.windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                n += w.gap + usize::from(i > 0);
+                n
+            })
+            .collect()
+    }
+
+    /// Number of window `idx` (see [`Session::window_numbers`]).
+    pub fn window_number(&self, idx: usize, base: usize) -> usize {
+        self.window_numbers(base).get(idx).copied().unwrap_or(base + idx)
+    }
+
+    /// Index of the window numbered `number`, if any.
+    pub fn window_index(&self, number: usize, base: usize) -> Option<usize> {
+        self.window_numbers(base).iter().position(|n| *n == number)
+    }
+
+    /// Close any numbering gaps unless renumber-windows is off. Returns
+    /// whether anything changed.
+    pub fn renumber(&mut self, global: &Options) -> bool {
+        if !options::flag(&[&self.options, global], "renumber-windows") || self.windows.iter().all(|w| w.gap == 0) {
+            return false;
+        }
+        for w in &mut self.windows {
+            w.gap = 0;
+        }
+        true
+    }
+
     /// Remove a window, keeping `active_window` pointing at the same window
     /// (or its nearest neighbour if it was the one removed).
     pub fn remove_window(&mut self, win_idx: usize) -> Option<Window> {
@@ -280,6 +319,11 @@ impl Session {
             return None;
         }
         let win = self.windows.remove(win_idx);
+        // Keep the later windows' numbers; `renumber` closes the gap when
+        // renumber-windows is on.
+        if let Some(next) = self.windows.get_mut(win_idx) {
+            next.gap += win.gap + 1;
+        }
         if win_idx < self.active_window {
             self.active_window -= 1;
         }

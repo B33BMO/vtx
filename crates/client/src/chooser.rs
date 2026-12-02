@@ -76,9 +76,20 @@ impl Chooser {
         self
     }
 
-    /// Command-line target for a window (numbered from `base`).
+    /// The window's number: from the server, or index plus `base` for
+    /// servers that don't send one.
+    fn number(&self, sid: SessionId, win: usize) -> usize {
+        self.tree
+            .iter()
+            .find(|s| s.id == sid)
+            .and_then(|s| s.windows.get(win))
+            .and_then(|w| w.number)
+            .unwrap_or(win + self.base)
+    }
+
+    /// Command-line target for a window.
     fn target(&self, sid: SessionId, win: usize) -> String {
-        quote(&format!("${}:{}", sid.0, win + self.base))
+        quote(&format!("${}:{}", sid.0, self.number(sid, win)))
     }
 
     /// Replace the tree (after a kill), keeping state consistent with it.
@@ -307,7 +318,7 @@ impl Chooser {
                         let flag = if current { "*" } else { " " };
                         let panes = if win.panes == 1 { String::new() } else { format!("  [{} panes]", win.panes) };
                         OverlayRow {
-                            text: format!("{key}    {}: {}{flag}  {}{panes}", w + self.base, win.name, win.command),
+                            text: format!("{key}    {}: {}{flag}  {}{panes}", self.number(s.id, w), win.name, win.command),
                             dim: !current,
                             marked: (s.id, w) == self.origin,
                         }
@@ -324,7 +335,7 @@ mod tests {
     use vtx_core::ipc::TreeWindow;
 
     fn win(name: &str) -> TreeWindow {
-        TreeWindow { name: name.into(), panes: 1, command: "zsh".into() }
+        TreeWindow { name: name.into(), panes: 1, command: "zsh".into(), number: None }
     }
 
     /// main ($0, on window 1 of 2) and work ($1, on window 0 of 1).

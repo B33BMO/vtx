@@ -104,6 +104,7 @@ fn binding_update(st: &ServerState, cs: &ClientState, last: &mut Option<(Session
         prefix2: vtx_core::options::lookup(&levels, "prefix2").map_or_else(String::new, |v| v.to_string()),
         repeat_time: vtx_core::options::number(&levels, "repeat-time") as u64,
         mouse: vtx_core::options::flag(&levels, "mouse"),
+        escape_time: vtx_core::options::number(&levels, "escape-time") as u64,
     };
     Some(serde_json::to_string(&msg).unwrap() + "\n")
 }
@@ -585,12 +586,37 @@ fn handle_message(
             ServerMsg::Error { msg: "Pane not found".into() }
         }
         ClientMsg::Command { line } => commands::run(st, cs, &line),
-        ClientMsg::CopyKey { key } => {
+        ClientMsg::CopyKey { key, mouse } => {
             let table = cs.attached_session.and_then(|sid| st.sessions.get(&sid)).map(|s| {
                 if st.config.string(Some(&s.active_window().options), "mode-keys") == "emacs" { "copy-mode" } else { "copy-mode-vi" }
             });
+            let key = vtx_core::bindings::normalize(&key);
+            let binding = table.and_then(|t| st.tables.get(t)).and_then(|t| t.get(&key)).cloned();
+            // Mouse keys first put the cursor under the pointer.
+            if let (Some((col, row)), Some(sid)) = (mouse, cs.attached_session)
+                && let Some(cm) = cs.copy.as_mut()
+                && let Some(p) = st.sessions.get(&sid).and_then(|s| s.active_window().panes.get(&cm.pane))
+            {
+                cm.mouse_to(&p.parser.grid, col, row);
+            }
+            // vi-style repeat counts: unbound digits (and 0 after a digit)
+            // build a count for the next command.
+            if let Some(cm) = cs.copy.as_mut()
+                && mouse.is_none()
+                && let Some(d) = key.chars().next().filter(|_| key.len() == 1).and_then(|c| c.to_digit(10))
+                && (binding.is_none() || (d == 0 && cm.has_count()))
+                && cm.push_count(d)
+            {
+                return match cs.attached_session.and_then(|sid| st.sessions.get(&sid)) {
+                    Some(session) => build_render_msg(session, cs.cols, cs.rows, &st.config),
+                    None => ServerMsg::Detached,
+                };
+            }
+            if binding.is_none() && mouse.is_none() && let Some(cm) = cs.copy.as_mut() {
+                cm.take_count();
+            }
             if cs.copy.is_some()
-                && let Some(binding) = table.and_then(|t| st.tables.get(t)).and_then(|t| t.get(&vtx_core::bindings::normalize(&key)))
+                && let Some(binding) = binding
             {
                 let line = binding.line.clone();
                 let result = commands::run(st, cs, &line);
@@ -627,7 +653,9 @@ fn handle_message(
                     windows: s
                         .windows
                         .iter()
-                        .map(|w| vtx_core::ipc::TreeWindow {
+                        .zip(s.window_numbers(st.config.number(Some(&s.options), "base-index")))
+                        .map(|(w, number)| vtx_core::ipc::TreeWindow {
+                            number: Some(number),
                             name: w.name.clone(),
                             panes: w.layout.pane_ids().len(),
                             command: w
@@ -765,7 +793,7 @@ fn handle_message(
                     if win.panes.is_empty() {
                         // Last pane in window — remove the window
                         let win_idx = session.active_window;
-                        session.windows.remove(win_idx);
+                        session.remove_window(win_idx);
 
                         if session.windows.is_empty() {
                             // Last window — remove session
@@ -1034,6 +1062,7 @@ fn handle_message(
                                 current_preset: None,
                                 options: Default::default(),
                                 alerts: Default::default(),
+                                gap: 0,
                             };
                             session.windows.push(window);
                             session.active_window = session.windows.len() - 1;
@@ -1415,6 +1444,7 @@ fn process_plugin_actions(
                                 current_preset: None,
                                 options: Default::default(),
                                 alerts: Default::default(),
+                                gap: 0,
                             };
                             session.windows.push(window);
                             session.active_window = session.windows.len() - 1;
@@ -1569,6 +1599,7 @@ fn save_session_to_disk(session: &Session) -> std::result::Result<(), String> {
             layout: layout_json,
             focused_pane: win.focused_pane.0,
             options: win.options.clone(),
+            gap: win.gap,
         });
     }
 
@@ -1688,6 +1719,7 @@ fn restore_session_from_disk(
             current_preset: None,
             options: saved_win.options.clone(),
             alerts: Default::default(),
+            gap: saved_win.gap,
         };
         session.windows.push(win);
     }
@@ -1939,7 +1971,7 @@ fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> Sty
             .windows
             .iter()
             .enumerate()
-            .map(|(i, w)| format!("{}:{}{}", i + base, w.name, format::window_flags(session, i)))
+            .map(|(i, w)| format!("{}:{}{}", session.window_number(i, base), w.name, format::window_flags(session, i)))
             .collect::<Vec<_>>()
             .join(" \u{2502} ")
     };
@@ -2036,7 +2068,7 @@ fn build_status_bar(session: &Session, cfg: &Config, client_prefix: bool) -> Sty
             } else { standard() };
             let label = match fmt {
                 Some(f) => format::expand(&wctx, &format::strftime(&f)),
-                None => format!(" {}:{}{} ", i + base, w.name, format::window_flags(session, i)),
+                None => format!(" {}:{}{} ", session.window_number(i, base), w.name, format::window_flags(session, i)),
             };
             // Active tab gets the configured colours; inactive tabs are
             // dimmed toward the bar, and flagged ones stand out (tmux's
@@ -2180,6 +2212,8 @@ fn drain_all_sessions(state: &mut ServerState) -> bool {
         let base = state.config.number(Some(&session.options), "base-index");
         let history = state.config.number(Some(&session.options), "history-limit");
         let mut out = AlertOutcome::default();
+        any_output |= session.renumber(global);
+        let numbers = session.window_numbers(base);
         for (wi, window) in session.windows.iter_mut().enumerate() {
             let mut activity = false;
             let mut bell = false;
@@ -2195,7 +2229,7 @@ fn drain_all_sessions(state: &mut ServerState) -> bool {
                 activity |= pane.output_seq != seq;
                 bell |= std::mem::take(&mut pane.parser.grid.bell);
             }
-            check_alerts(window, wi == session.active_window, activity, bell, now, global, wi + base, &mut out);
+            check_alerts(window, wi == session.active_window, activity, bell, now, global, numbers[wi], &mut out);
         }
         any_output |= out.changed;
         if out.ring {
@@ -2524,6 +2558,7 @@ mod tests {
             current_preset: None,
             options: Default::default(),
             alerts: Default::default(),
+            gap: 0,
         });
         session.active_window = 1;
         assert!(session.remove_pane(0, PaneId(1)));
@@ -2551,6 +2586,7 @@ mod tests {
             current_preset: None,
             options: Default::default(),
             alerts: Default::default(),
+            gap: 0,
         });
         state.sessions.insert(SessionId(1), session);
         assert!(refresh_window_names(&mut state));

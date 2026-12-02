@@ -45,10 +45,10 @@ impl TmuxConfig {
                 Command::BindKey { table, key, line, repeat } => bindings::insert(&mut cfg.tables, table, key, line.clone(), *repeat, false),
                 Command::UnbindKey { table, key } => bindings::remove(&mut cfg.tables, table, key.as_deref()),
                 Command::SetOption(change) => {
-                    if let Err(e) = options::update(&mut cfg.options, None, change) {
-                        if !change.quiet { warnings.push(format!("line {line_no}: {e}")); }
-                    } else if change.name == "mode-keys" && change.value.as_deref() == Some("emacs") && !change.quiet {
-                        warnings.push(format!("line {line_no}: Emacs copy-mode movement is not implemented; using vi defaults in the copy-mode table"));
+                    if let Err(e) = options::update(&mut cfg.options, None, change)
+                        && !change.quiet
+                    {
+                        warnings.push(format!("line {line_no}: {e}"));
                     }
                 }
                 _ => unreachable!(),

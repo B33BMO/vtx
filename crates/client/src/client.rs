@@ -1,4 +1,4 @@
-use crossterm::event::{self, Event, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -248,9 +248,13 @@ impl VtxClient {
             }
         });
 
+        // tmux escape-time, updated from the server's Bindings message.
+        let escape_time = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(state.escape_time));
+
         // Spawn blocking input reader with mouse capture
         let input_handle = {
             let tx = event_tx.clone();
+            let escape_time = escape_time.clone();
             tokio::task::spawn_blocking(move || {
                 let _ = crossterm::execute!(
                     std::io::stdout(),
@@ -261,18 +265,43 @@ impl VtxClient {
                 // `abort()` can't stop a blocking task, and the runtime waits
                 // for it on shutdown, so exit on our own once the attach loop
                 // drops the receiver (detach, session end, server gone).
-                while !tx.is_closed() {
-                    if event::poll(Duration::from_millis(8)).unwrap_or(false) {
-                        let ev = match event::read() {
-                            Ok(Event::Key(ke)) => TermEvent::Key(ke),
-                            Ok(Event::Mouse(me)) => TermEvent::Mouse(me),
-                            Ok(Event::Resize(c, r)) => TermEvent::Resize(c, r),
-                            Ok(Event::Paste(text)) => TermEvent::Paste(text),
-                            Ok(_) => continue,
-                            Err(_) => break,
-                        };
+                let convert = |ev| match ev {
+                    Event::Key(ke) => Some(TermEvent::Key(ke)),
+                    Event::Mouse(me) => Some(TermEvent::Mouse(me)),
+                    Event::Resize(c, r) => Some(TermEvent::Resize(c, r)),
+                    Event::Paste(text) => Some(TermEvent::Paste(text)),
+                    _ => None,
+                };
+                'input: while !tx.is_closed() {
+                    if !event::poll(Duration::from_millis(8)).unwrap_or(false) {
+                        continue;
+                    }
+                    let Ok(ev) = event::read() else { break };
+                    let mut events = Vec::with_capacity(2);
+                    // escape-time: a lone Escape followed by a key within the
+                    // window is Meta+key (how terminals send Alt).
+                    let wait = escape_time.load(std::sync::atomic::Ordering::Relaxed);
+                    match ev {
+                        Event::Key(esc) if esc.code == KeyCode::Esc && esc.modifiers.is_empty() && wait > 0
+                            && event::poll(Duration::from_millis(wait)).unwrap_or(false) =>
+                        {
+                            let Ok(next) = event::read() else { break };
+                            match next {
+                                Event::Key(mut k) if k.code != KeyCode::Esc && !k.modifiers.contains(KeyModifiers::ALT) => {
+                                    k.modifiers |= KeyModifiers::ALT;
+                                    events.push(TermEvent::Key(k));
+                                }
+                                other => {
+                                    events.push(TermEvent::Key(esc));
+                                    events.extend(convert(other));
+                                }
+                            }
+                        }
+                        other => events.extend(convert(other)),
+                    }
+                    for ev in events {
                         if tx.blocking_send(ev).is_err() {
-                            break;
+                            break 'input;
                         }
                     }
                 }
@@ -304,7 +333,9 @@ impl VtxClient {
                     let Some(msg) = result else { break }; // reader task ended
                     let old_mouse = state.mouse;
                     let old_title = state.frame.as_ref().and_then(|f| f.status.title.clone());
-                    match state.on_server_msg(msg) {
+                    let result = state.on_server_msg(msg);
+                    escape_time.store(state.escape_time, std::sync::atomic::Ordering::Relaxed);
+                    match result {
                         Ok(fx) => {
                             if state.mouse != old_mouse {
                                 if state.mouse {

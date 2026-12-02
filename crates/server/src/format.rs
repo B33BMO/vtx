@@ -86,11 +86,11 @@ pub fn var(ctx: &FormatCtx, name: &str) -> Option<String> {
                 .iter()
                 .enumerate()
                 .filter(|(i, w)| *i != s.active_window && w.alerts.any())
-                .map(|(i, _)| format!("{}{}", i + ctx.base_index, window_flags(s, i).trim_end_matches(['-', 'Z'])))
+                .map(|(i, _)| format!("{}{}", s.window_number(i, ctx.base_index), window_flags(s, i).trim_end_matches(['-', 'Z'])))
                 .collect();
             flagged.join(",")
         }
-        "window_index" => (ctx.win + ctx.base_index).to_string(),
+        "window_index" => s.window_number(ctx.win, ctx.base_index).to_string(),
         "window_name" => w.name.clone(),
         "window_panes" => w.layout.pane_ids().len().to_string(),
         "window_active" => bool_str(ctx.win == s.active_window),

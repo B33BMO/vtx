@@ -44,6 +44,10 @@ pub(super) fn run(st: &mut ServerState, cs: &mut ClientState, line: &str) -> Ser
     let mut error = None;
     for cmd in commands {
         let result = execute(st, cs, cmd, &mut out);
+        let global = &st.config.options;
+        for s in st.sessions.values_mut() {
+            s.renumber(global);
+        }
         // Keep last-window / last-pane history current between commands,
         // so `select-window -t 2 ; last-window` behaves.
         for s in st.sessions.values_mut() {
@@ -156,7 +160,7 @@ fn find_window(s: &Session, spec: &str, current: usize, base: usize) -> Result<u
         "^" => 0,
         "$" => n - 1,
         _ => match spec.parse::<usize>() {
-            Ok(i) => i.checked_sub(base).ok_or_else(|| format!("can't find window: {spec}"))?,
+            Ok(i) => s.window_index(i, base).ok_or_else(|| format!("can't find window: {spec}"))?,
             Err(_) => s
                 .windows
                 .iter()
@@ -439,7 +443,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             return Ok(());
         }
         Command::SetOption(change) if change.global || change.server || vtx_core::options::find(&change.name).is_some_and(|d| d.scope == vtx_core::options::Scope::Server) => {
-            return set_option(st, None, change, out);
+            return set_option(st, None, change);
         }
         Command::ShowOptions { name, global, window, server, value_only, target } => {
             use vtx_core::options::{self, Scope};
@@ -470,7 +474,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
     let default_command = (!default_command.is_empty()).then_some(default_command);
 
     match cmd {
-        Command::SetOption(change) => set_option(st, Some(ctx), &change, out)?,
+        Command::SetOption(change) => set_option(st, Some(ctx), &change)?,
         Command::SplitWindow { horizontal, detached, cwd, command, target } => {
             let t = resolve_pane(st, ctx, target.as_deref())?;
             let cwd = match cwd {
@@ -527,6 +531,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 current_preset: None,
                 options: Default::default(),
                 alerts: Default::default(),
+                gap: 0,
             });
             if !detached {
                 s.active_window = s.windows.len() - 1;
@@ -631,14 +636,14 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             };
             via_msg(st, cs, ctx, false, msg)?;
         }
-        Command::SendKeys { copy_command: true, keys, .. } => {
+        Command::SendKeys { copy_command: true, keys, repeat, .. } => {
             let (cmd, arg) = keys.split_first().ok_or("send-keys -X: missing command")?;
             if arg.is_empty() && matches!(cmd.as_str(), "search-forward" | "search-backward") {
                 if cs.copy.is_none() { return Err("not in copy mode".into()); }
                 out.special = Some(ServerMsg::CopySearch { backward: cmd == "search-backward" });
             } else {
                 let arg = (!arg.is_empty()).then(|| arg.join(" "));
-                copy_command(st, cs, cmd, arg.as_deref())?;
+                copy_command(st, cs, cmd, arg.as_deref(), repeat)?;
             }
         }
         Command::CopyMode { page_up, exit_at_bottom } => {
@@ -652,7 +657,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             }
             cs.scroll_offset = 0;
             if page_up {
-                copy_command(st, cs, "page-up", None)?;
+                copy_command(st, cs, "page-up", None, None)?;
             }
         }
         Command::SendKeys { target, literal, keys, .. } => {
@@ -786,7 +791,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 .enumerate()
                 .map(|(i, w)| {
                     let flag = if i == s.active_window { "*" } else if Some(i) == s.last_window { "-" } else { "" };
-                    format!("{}: {}{flag} ({} panes)", i + base, w.name, w.layout.pane_ids().len())
+                    format!("{}: {}{flag} ({} panes)", s.window_number(i, base), w.name, w.layout.pane_ids().len())
                 })
                 .collect();
         }
@@ -834,6 +839,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 current_preset: None,
                 options: Default::default(),
                 alerts: Default::default(),
+                gap: 0,
             });
             let new_win = s.windows.len() - 1;
             if !detached {
@@ -877,7 +883,14 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             }
             d.reflow(dst.win);
         }
-        Command::MoveWindow { source, target } => {
+        Command::MoveWindow { renumber: true, target, .. } => {
+            // `move-window -r`: close the numbering gaps in a session.
+            let sid = resolve_session(st, ctx, target.as_deref())?;
+            for w in &mut st.sessions.get_mut(&sid).ok_or("session gone")?.windows {
+                w.gap = 0;
+            }
+        }
+        Command::MoveWindow { source, target, .. } => {
             let src = resolve_window(st, ctx, source.as_deref())?;
             // Destination: "session:index", "session:", "index", or "session".
             let (dst_sid, dst_idx) = match target.as_deref() {
@@ -893,6 +906,15 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                     },
                 },
             };
+            // The destination is a window number; turn it into a list slot.
+            let slot = |s: &Session, n: usize| {
+                let base = st.config.number(Some(&s.options), "base-index");
+                s.window_numbers(base).iter().position(|x| *x >= n).unwrap_or(s.windows.len())
+            };
+            let dst_idx = match (dst_idx, st.sessions.get(&dst_sid)) {
+                (Some(n), Some(d)) => Some(slot(d, n)),
+                _ => None,
+            };
             if dst_sid == src.sid {
                 let s = st.sessions.get_mut(&src.sid).ok_or("session gone")?;
                 let to = dst_idx.unwrap_or(s.windows.len() - 1).min(s.windows.len() - 1);
@@ -904,7 +926,8 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                     st.sessions.remove(&src.sid);
                 }
                 let d = st.sessions.get_mut(&dst_sid).ok_or("target session gone")?;
-                let win = d.adopt_window(win);
+                let mut win = d.adopt_window(win);
+                win.gap = 0;
                 let at = dst_idx.unwrap_or(d.windows.len()).min(d.windows.len());
                 d.windows.insert(at, win);
                 // Keep the destination's current window current.
@@ -922,6 +945,10 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
             }
             let s = st.sessions.get_mut(&a.sid).ok_or("session gone")?;
             s.windows.swap(a.win, b.win);
+            // Numbers belong to the slots, not the windows.
+            let (ga, gb) = (s.windows[a.win].gap, s.windows[b.win].gap);
+            s.windows[a.win].gap = gb;
+            s.windows[b.win].gap = ga;
             // The current window follows the swap, as in tmux.
             if s.active_window == a.win {
                 s.active_window = b.win;
@@ -1017,7 +1044,9 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
 
 /// Run a copy-mode command (`send-keys -X ...`) for this client, acting on
 /// the outcome: copies go to a new paste buffer and the client's clipboard.
-pub(super) fn copy_command(st: &mut ServerState, cs: &mut ClientState, cmd: &str, arg: Option<&str>) -> Result<(), String> {
+/// Run a `send-keys -X` command in the client's copy mode, `repeat` times
+/// (`-N`), or as many as the count typed before it (`5j`).
+pub(super) fn copy_command(st: &mut ServerState, cs: &mut ClientState, cmd: &str, arg: Option<&str>, repeat: Option<u32>) -> Result<(), String> {
     let sid = cs.attached_session.ok_or("not attached")?;
     let cm = cs.copy.as_mut().ok_or("not in copy mode")?;
     let grid = st
@@ -1031,7 +1060,8 @@ pub(super) fn copy_command(st: &mut ServerState, cs: &mut ClientState, cmd: &str
         return Err("copy-mode pane is gone".into());
     };
     use crate::copy_mode::Outcome;
-    match cm.apply(grid, cmd, arg)? {
+    let typed = cm.take_count();
+    match cm.apply_n(grid, cmd, arg, repeat.unwrap_or(typed))? {
         Outcome::Stay => {}
         Outcome::Exit => cs.copy = None,
         Outcome::Copy { text, exit } => {
@@ -1054,7 +1084,7 @@ pub(super) fn copy_command(st: &mut ServerState, cs: &mut ClientState, cmd: &str
 /// `set-option` / `set-window-option` for the options in
 /// `vtx_core::options`: on the target window or session, or globally with
 /// `-g` (`ctx` is None then).
-fn set_option(st: &mut ServerState, ctx: Option<Ctx>, change: &command::SetOption, out: &mut Outcome) -> Result<(), String> {
+fn set_option(st: &mut ServerState, ctx: Option<Ctx>, change: &command::SetOption) -> Result<(), String> {
     use vtx_core::options::{self, Scope};
     let mut change_option = || -> Result<(), String> {
         let def = options::find(&change.name).ok_or_else(|| format!("unknown option: {}", change.name))?;
@@ -1077,9 +1107,6 @@ fn set_option(st: &mut ServerState, ctx: Option<Ctx>, change: &command::SetOptio
     match change_option() {
         Ok(()) => {
             st.binding_revision = st.binding_revision.wrapping_add(1);
-            if change.name == "mode-keys" && change.value.as_deref() == Some("emacs") && !change.quiet {
-                out.output.push("Emacs copy-mode movement is not implemented; using vi defaults in the copy-mode table".into());
-            }
             Ok(())
         }
         Err(_) if change.quiet => Ok(()),
@@ -1107,8 +1134,13 @@ fn move_window_within(s: &mut Session, from: usize, to: usize) {
     let mut order: Vec<usize> = (0..s.windows.len()).collect();
     let moved = order.remove(from);
     order.insert(to, moved);
+    let gaps: Vec<usize> = s.windows.iter().map(|w| w.gap).collect();
     let mut old: Vec<Option<Window>> = std::mem::take(&mut s.windows).into_iter().map(Some).collect();
     s.windows = order.iter().map(|i| old[*i].take().expect("each index once")).collect();
+    // Numbers belong to the slots, not the windows.
+    for (w, gap) in s.windows.iter_mut().zip(gaps) {
+        w.gap = gap;
+    }
     fn new_pos(order: &[usize], i: usize) -> usize {
         order.iter().position(|o| *o == i).unwrap_or(0)
     }
@@ -1179,6 +1211,7 @@ mod tests {
             current_preset: None,
             options: Default::default(),
             alerts: Default::default(),
+            gap: 0,
             auto_name: false,
         });
         s.windows[0].name = "code".into();
@@ -1212,11 +1245,77 @@ mod tests {
         assert!(ok(&mut st, &mut cs, "list-keys -T prefix").is_empty());
         assert_eq!(st.tables["root"]["M-X"].line, "display-message rebound");
         ok(&mut st, &mut cs, "copy-mode ; bind -T copy-mode-vi y send-keys -X cursor-up");
-        handle_message(&mut st, &mut cs, ClientMsg::CopyKey { key: "y".into() });
+        handle_message(&mut st, &mut cs, ClientMsg::CopyKey { key: "y".into(), mouse: None });
         assert!(cs.copy.is_some());
         ok(&mut st, &mut cs, "bind -T copy-mode-vi y send-keys -X cancel");
-        handle_message(&mut st, &mut cs, ClientMsg::CopyKey { key: "y".into() });
+        handle_message(&mut st, &mut cs, ClientMsg::CopyKey { key: "y".into(), mouse: None });
         assert!(cs.copy.is_none());
+    }
+
+    #[test]
+    fn renumber_windows_off_keeps_gaps() {
+        let (mut st, mut cs) = setup();
+        ok(&mut st, &mut cs, "set -g base-index 1 ; new-window -d -n third ; new-window -d -n fourth");
+        ok(&mut st, &mut cs, "set -g renumber-windows off ; kill-window -t 2");
+        let list = ok(&mut st, &mut cs, "list-windows");
+        assert_eq!(list.iter().map(|l| l.split(':').next().unwrap()).collect::<Vec<_>>(), ["1", "3", "4"]);
+        // Targets use the numbers, gaps included.
+        ok(&mut st, &mut cs, "select-window -t 3");
+        assert_eq!(st.sessions[&SessionId(0)].active_window, 1);
+        assert!(err(&mut st, &mut cs, "select-window -t 2").contains("can't find window"));
+        // A new window goes after the last number; the first one leaving
+        // keeps the rest in place.
+        ok(&mut st, &mut cs, "new-window -d -n fifth ; kill-window -t 1");
+        assert_eq!(st.sessions[&SessionId(0)].window_numbers(1), [3, 4, 5]);
+        // move-window -r closes the gaps; turning renumbering on does too.
+        ok(&mut st, &mut cs, "move-window -r");
+        assert_eq!(st.sessions[&SessionId(0)].window_numbers(1), [1, 2, 3]);
+        ok(&mut st, &mut cs, "kill-window -t 2 ; set -g renumber-windows on");
+        assert_eq!(st.sessions[&SessionId(0)].window_numbers(1), [1, 2]);
+    }
+
+    #[test]
+    fn copy_mode_counts_mouse_and_emacs_table() {
+        let (mut st, mut cs) = setup();
+        let key = |st: &mut ServerState, cs: &mut ClientState, k: &str, mouse| {
+            handle_message(st, cs, ClientMsg::CopyKey { key: k.into(), mouse });
+        };
+        let indicator = |st: &ServerState, cs: &ClientState| {
+            let cm = cs.copy.as_ref().unwrap();
+            cm.indicator(&st.sessions[&SessionId(0)].windows[0].panes[&cm.pane].parser.grid)
+        };
+        ok(&mut st, &mut cs, "copy-mode");
+        key(&mut st, &mut cs, "1", None);
+        key(&mut st, &mut cs, "2", None);
+        assert!(indicator(&st, &cs).contains("(repeat: 12)"));
+        key(&mut st, &mut cs, "k", None);
+        assert!(!indicator(&st, &cs).contains("repeat"), "the motion used the count");
+        // Unbound keys drop a pending count too.
+        key(&mut st, &mut cs, "3", None);
+        key(&mut st, &mut cs, "F7", None);
+        assert!(!indicator(&st, &cs).contains("repeat"));
+        // Dragging selects from the press point; releasing copies and exits.
+        key(&mut st, &mut cs, "MouseDown1Pane", Some((0, 0)));
+        key(&mut st, &mut cs, "MouseDrag1Pane", Some((0, 0)));
+        assert!(indicator(&st, &cs).contains("VISUAL"));
+        key(&mut st, &mut cs, "MouseDragMove1Pane", Some((3, 0)));
+        key(&mut st, &mut cs, "MouseDragEnd1Pane", Some((3, 0)));
+        assert!(cs.copy.is_none());
+        assert!(cs.pending_clipboard.is_some());
+        // mode-keys emacs switches to the copy-mode table.
+        ok(&mut st, &mut cs, "setw -g mode-keys emacs ; copy-mode");
+        key(&mut st, &mut cs, "C-Space", None);
+        assert!(indicator(&st, &cs).contains("VISUAL"));
+        key(&mut st, &mut cs, "C-g", None);
+        assert!(!indicator(&st, &cs).contains("VISUAL"));
+        key(&mut st, &mut cs, "q", None);
+        assert!(cs.copy.is_none());
+    }
+
+    #[test]
+    fn send_keys_n_repeats_copy_commands() {
+        assert!(matches!(command::parse("send -N 3 -X cursor-up").unwrap()[0], Command::SendKeys { repeat: Some(3), .. }));
+        assert!(command::parse("send -N x -X cursor-up").is_err());
     }
 
     #[test]
