@@ -519,6 +519,32 @@ fn handle_message(
             ServerMsg::Error { msg: "Pane not found".into() }
         }
         ClientMsg::Command { line } => commands::run(st, cs, &line),
+        ClientMsg::GetTree => {
+            let mut sessions: Vec<&Session> = st.sessions.values().collect();
+            sessions.sort_by_key(|s| s.id.0);
+            let sessions = sessions
+                .into_iter()
+                .map(|s| vtx_core::ipc::TreeSession {
+                    id: s.id,
+                    name: s.name.clone(),
+                    active_window: s.active_window,
+                    windows: s
+                        .windows
+                        .iter()
+                        .map(|w| vtx_core::ipc::TreeWindow {
+                            name: w.name.clone(),
+                            panes: w.layout.pane_ids().len(),
+                            command: w
+                                .panes
+                                .get(&w.focused_pane)
+                                .and_then(|p| p.current_command())
+                                .unwrap_or_default(),
+                        })
+                        .collect(),
+                })
+                .collect();
+            ServerMsg::Tree { sessions, attached: cs.attached_session }
+        }
         ClientMsg::PaneInput { pane, data } => {
             let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get_mut(&sid)) else {
                 return ServerMsg::Error { msg: "No session attached".into() };

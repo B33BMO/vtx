@@ -13,6 +13,37 @@ const BORDER_V: char = '│';
 const BORDER_H: char = '─';
 
 // Box-drawing characters for popup borders
+/// One row of a list overlay.
+#[derive(Debug, Clone, Default)]
+pub struct OverlayRow {
+    pub text: String,
+    /// Drawn muted (e.g. secondary rows).
+    pub dim: bool,
+    /// Drawn highlighted (e.g. where you are now).
+    pub marked: bool,
+}
+
+/// Terminal display width of `s`.
+fn display_width(s: &str) -> usize {
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+/// Truncate or pad `s` to exactly `width` display columns.
+fn fit(s: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > width {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.extend(std::iter::repeat_n(' ', width - w));
+    out
+}
+
 const BOX_TL: char = '╭';
 const BOX_TR: char = '╮';
 const BOX_BL: char = '╰';
@@ -532,6 +563,83 @@ impl TtyRenderer {
     /// Draw a centered settings/theme menu overlay.
     /// `items` is the list of theme names, `selected` is the highlighted index,
     /// `active_theme` is the currently applied theme name.
+    /// Draw a list box near the top of the screen, over the current frame.
+    /// The selected row is highlighted and kept in view; `footer` holds key
+    /// hints. Like the menus, it draws straight to the terminal, so call
+    /// `invalidate()` once it closes.
+    pub fn render_list_overlay(
+        &mut self,
+        title: &str,
+        rows: &[OverlayRow],
+        selected: usize,
+        footer: &str,
+    ) -> io::Result<()> {
+        let cols = self.screen_cols as usize;
+        let screen_rows = self.screen_rows as usize;
+        if cols < 12 || screen_rows < 6 {
+            return Ok(());
+        }
+        let longest = rows.iter().map(|r| display_width(&r.text)).max().unwrap_or(0);
+        let width = (longest + 4).max(display_width(footer) + 4).max(40).min(cols - 2).min(90);
+        let inner = width - 2;
+        // Leave most of the screen visible: the window behind is the preview.
+        let max_body = ((screen_rows * 45) / 100).max(3);
+        let body = rows.len().clamp(1, max_body);
+        let mx = ((cols - width) / 2) as u16;
+        let my = 1u16;
+        // Scroll so the selection stays in view.
+        let first = selected.saturating_sub(body - 1).min(rows.len().saturating_sub(body));
+
+        let border = to_ct_color(&Color::Rgb(120, 160, 220));
+        let bg = to_ct_color(&Color::Rgb(22, 22, 30));
+        let fg = to_ct_color(&Color::Rgb(200, 200, 210));
+        let dim = to_ct_color(&Color::Rgb(120, 120, 140));
+        let mark = to_ct_color(&Color::Rgb(158, 206, 106));
+        let sel_fg = to_ct_color(&Color::Rgb(255, 255, 255));
+        let sel_bg = to_ct_color(&Color::Rgb(60, 90, 140));
+
+        let line = |this: &mut Self, y: u16, l: char, text: &str, r: char, tfg, tbg, bold: bool| -> io::Result<()> {
+            queue!(this.stdout, cursor::MoveTo(mx, y), SetForegroundColor(border), SetBackgroundColor(bg), style::Print(l))?;
+            queue!(this.stdout, SetForegroundColor(tfg), SetBackgroundColor(tbg))?;
+            if bold {
+                queue!(this.stdout, SetAttribute(Attribute::Bold))?;
+            }
+            queue!(this.stdout, style::Print(fit(text, inner)), SetAttribute(Attribute::Reset))?;
+            queue!(this.stdout, SetForegroundColor(border), SetBackgroundColor(bg), style::Print(r))
+        };
+
+        let top: String = std::iter::repeat_n(BOX_H, inner).collect();
+        let title_text = format!(" {title} ");
+        let fill = inner.saturating_sub(display_width(&title_text));
+        let title_bar = format!("{title_text}{}", std::iter::repeat_n(BOX_H, fill).collect::<String>());
+        line(self, my, BOX_TL, &title_bar, BOX_TR, border, bg, true)?;
+        for i in 0..body {
+            let y = my + 1 + i as u16;
+            match rows.get(first + i) {
+                Some(row) => {
+                    let (tfg, tbg) = if first + i == selected {
+                        (sel_fg, sel_bg)
+                    } else if row.marked {
+                        (mark, bg)
+                    } else if row.dim {
+                        (dim, bg)
+                    } else {
+                        (fg, bg)
+                    };
+                    line(self, y, BOX_V, &format!(" {}", row.text), BOX_V, tfg, tbg, first + i == selected)?;
+                }
+                None => line(self, y, BOX_V, "", BOX_V, fg, bg, false)?,
+            }
+        }
+        let sep: String = std::iter::repeat_n('─', inner).collect();
+        line(self, my + 1 + body as u16, '├', &sep, '┤', border, bg, false)?;
+        line(self, my + 2 + body as u16, BOX_V, &format!(" {footer}"), BOX_V, dim, bg, false)?;
+        line(self, my + 3 + body as u16, BOX_BL, &top, BOX_BR, border, bg, false)?;
+
+        queue!(self.stdout, SetForegroundColor(CtColor::Reset), SetBackgroundColor(CtColor::Reset), cursor::Hide)?;
+        self.stdout.flush()
+    }
+
     pub fn render_settings_menu(
         &mut self,
         items: &[String],

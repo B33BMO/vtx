@@ -1,3 +1,4 @@
+pub mod chooser;
 pub mod client;
 pub mod mouse;
 

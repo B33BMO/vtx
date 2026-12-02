@@ -938,9 +938,11 @@ fn move_window_within(s: &mut Session, from: usize, to: usize) {
     order.insert(to, moved);
     let mut old: Vec<Option<Window>> = std::mem::take(&mut s.windows).into_iter().map(Some).collect();
     s.windows = order.iter().map(|i| old[*i].take().expect("each index once")).collect();
-    let new_pos = |i: usize| order.iter().position(|o| *o == i).unwrap_or(0);
-    s.active_window = new_pos(s.active_window);
-    s.last_window = s.last_window.map(new_pos);
+    fn new_pos(order: &[usize], i: usize) -> usize {
+        order.iter().position(|o| *o == i).unwrap_or(0)
+    }
+    s.active_window = new_pos(&order, s.active_window);
+    s.last_window = s.last_window.map(|i| new_pos(&order, i));
 }
 
 fn pane(st: &ServerState, ctx: Ctx) -> Result<&Pane, String> {

@@ -24,6 +24,8 @@ enum InputAction {
     /// Open the command prompt in the status bar. On Enter the text (or
     /// `template` with `%%` replaced by it) runs as a command.
     Prompt { label: String, initial: String, template: Option<String> },
+    /// Open the session/window chooser.
+    ChooseTree { windows_expanded: bool },
     None,
 }
 
@@ -68,6 +70,7 @@ fn command_action(line: &str) -> InputAction {
             Command::CopyMode => InputAction::EnterCopyMode,
             Command::FindPrompt => InputAction::EnterSearchMode,
             Command::ShowSettings => InputAction::OpenSettings,
+            Command::ChooseTree { windows_expanded } => InputAction::ChooseTree { windows_expanded },
             Command::CommandPrompt { prompt, initial, template } => InputAction::Prompt {
                 label: prompt.map(|p| format!("({p}) ")).unwrap_or_else(|| ":".into()),
                 initial: initial.unwrap_or_default(),
@@ -174,6 +177,9 @@ impl VtxClient {
         let mut search_mode = false;
         let mut search_query = String::new();
         let mut prompt: Option<PromptState> = None;
+        // Session/window chooser, and whether one is waiting for its tree.
+        let mut chooser: Option<crate::chooser::Chooser> = None;
+        let mut chooser_pending: Option<bool> = None;
         let mut prompt_history: Vec<String> = Vec::new();
         // Command output or error shown in the status bar until the deadline.
         let mut status_message: Option<(String, bool, std::time::Instant)> = None;
@@ -375,6 +381,9 @@ impl VtxClient {
                                     CONTEXT_MENU_ITEMS, context_menu_selected,
                                 );
                             }
+                            if let Some(c) = &chooser {
+                                let _ = renderer.render_list_overlay("sessions", &c.overlay_rows(), c.selected, crate::chooser::FOOTER);
+                            }
                             // If settings menu is open, redraw it on top of the new frame
                             if settings_menu_open {
                                 let _ = renderer.render_settings_menu(
@@ -441,6 +450,18 @@ impl VtxClient {
                             info!("Config reloaded — prefix: ctrl-{new_prefix}");
                         }
                         Some(ServerMsg::Detached) => break,
+                        Some(ServerMsg::Tree { sessions, attached }) => {
+                            if let Some(expanded) = chooser_pending.take() {
+                                if let Some(a) = attached {
+                                    chooser = Some(crate::chooser::Chooser::new(sessions, a, expanded));
+                                }
+                            } else if let Some(c) = chooser.as_mut() {
+                                c.update(sessions, attached);
+                            }
+                            if let Some(c) = &chooser {
+                                let _ = renderer.render_list_overlay("sessions", &c.overlay_rows(), c.selected, crate::chooser::FOOTER);
+                            }
+                        }
                         Some(ServerMsg::CommandResult { output, error }) => {
                             let until = std::time::Instant::now() + Duration::from_secs(3);
                             status_message = match error {
@@ -651,6 +672,9 @@ impl VtxClient {
                                 }
                                 _ => {}
                             }
+                        }
+                        TermEvent::Mouse(_) if chooser.is_some() => {
+                            // The chooser is keyboard-driven; swallow the mouse.
                         }
                         TermEvent::Mouse(_) if settings_menu_open => {
                             // Consume mouse events while settings menu is open
@@ -956,6 +980,64 @@ impl VtxClient {
                         }
 
                         TermEvent::Key(key_event) => {
+                            // === Chooser: intercept all keys ===
+                            if let Some(c) = chooser.as_mut() {
+                                let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
+                                let mut send: Option<String> = None;
+                                let mut close = false;
+                                let mut refresh = false;
+                                match key_event.code {
+                                    KeyCode::Up | KeyCode::Char('k') => send = c.move_by(-1),
+                                    KeyCode::Down | KeyCode::Char('j') => send = c.move_by(1),
+                                    KeyCode::PageUp => send = c.move_by(-10),
+                                    KeyCode::PageDown => send = c.move_by(10),
+                                    KeyCode::Home | KeyCode::Char('g') => send = c.move_to(0),
+                                    KeyCode::End | KeyCode::Char('G') => send = c.move_to(usize::MAX / 2),
+                                    KeyCode::Left | KeyCode::Char('h') => send = c.collapse(),
+                                    KeyCode::Right | KeyCode::Char('l') => send = c.expand(),
+                                    KeyCode::Enter => {
+                                        send = Some(c.choose());
+                                        close = true;
+                                    }
+                                    KeyCode::Esc | KeyCode::Char('q') => {
+                                        send = Some(c.cancel());
+                                        close = true;
+                                    }
+                                    KeyCode::Char('c') if ctrl => {
+                                        send = Some(c.cancel());
+                                        close = true;
+                                    }
+                                    KeyCode::Char('x') => {
+                                        send = c.kill();
+                                        refresh = true;
+                                    }
+                                    KeyCode::Char(d @ '0'..='9') => {
+                                        let n = d as usize - '0' as usize;
+                                        if n < c.rows().len() {
+                                            c.move_to(n);
+                                            send = Some(c.choose());
+                                            close = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if let Some(line) = send {
+                                    send_msg(&mut writer, &ClientMsg::Command { line }).await?;
+                                }
+                                if refresh {
+                                    send_msg(&mut writer, &ClientMsg::GetTree).await?;
+                                }
+                                if close {
+                                    chooser = None;
+                                    // The overlay bypassed the diff buffers; repaint fully.
+                                    renderer.invalidate();
+                                    send_msg(&mut writer, &ClientMsg::ScrollBack { offset: scroll_offset }).await?;
+                                } else if let Some(c) = &chooser {
+                                    let _ = renderer.render_list_overlay("sessions", &c.overlay_rows(), c.selected, crate::chooser::FOOTER);
+                                }
+                                continue;
+                            }
+
                             // === Command prompt: intercept all keys ===
                             let mut prompt_action: Option<InputAction> = None;
                             if let Some(p) = prompt.as_mut() {
@@ -1377,6 +1459,10 @@ impl VtxClient {
                                         );
                                     }
                                 }
+                                InputAction::ChooseTree { windows_expanded } => {
+                                    chooser_pending = Some(windows_expanded);
+                                    send_msg(&mut writer, &ClientMsg::GetTree).await?;
+                                }
                                 InputAction::Prompt { label, initial, template } => {
                                     let p = PromptState { label, text: initial, template, history_pos: None };
                                     redraw_status(&mut renderer, &last_frame, |s| p.status(s), prefix_active, selection.as_ref());
@@ -1738,7 +1824,10 @@ fn handle_prefix_key(key: KeyEvent, cfg: &KeyConfig) -> InputAction {
         KeyCode::Char('p') => InputAction::Send(ClientMsg::PrevWindow),
         KeyCode::Char('D') | KeyCode::Char('d') => InputAction::Detach,
         KeyCode::Char('R') | KeyCode::Char('r') => InputAction::SourceConfig,
-        KeyCode::Char('S') | KeyCode::Char('s') => InputAction::OpenSettings,
+        KeyCode::Char('S') => InputAction::OpenSettings,
+        KeyCode::Char('s') => command_action("choose-tree -s"),
+        KeyCode::Char('w') => command_action("choose-tree -w"),
+        KeyCode::Char('!') => command_action("break-pane"),
         KeyCode::Char(c) if c == cfg.prefix_key && key.modifiers.contains(KeyModifiers::CONTROL) => {
             // Double-tap prefix sends the literal key
             let byte = (c as u8).to_ascii_lowercase() - b'a' + 1;

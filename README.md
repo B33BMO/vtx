@@ -195,11 +195,20 @@ When you run `vtx <command>` from inside a pane, vtx works out which pane you ty
 | `run-shell` (`run`) | `-b` background; last line of output shows in the status bar |
 | `display-popup` (`popup`) | `[command]`, `-C` close |
 | `respawn-pane` (`respawnp`) | `-t pane` |
+| `break-pane` (`breakp`) | `-d`, `-n name`, `-s pane`: move a pane into its own window |
+| `join-pane` (`joinp`, `move-pane`) | `-h/-v`, `-d`, `-s pane`, `-t pane`: move a pane next to another, across windows or sessions |
+| `move-window` (`movew`) / `swap-window` (`swapw`) | `-s window`, `-t window` (`-t other:` moves to another session) |
+| `new-session` (`new`) | `-d`, `-s name`, `-n window-name`, `-c dir`, `[command]` |
+| `switch-client` (`switchc`) | `-t session[:window]`, `-n` / `-p` / `-l` |
+| `send-prefix` | send the prefix key to the pane |
 | `list-sessions` (`ls`) / `list-windows` (`lsw`) / `list-panes` (`lsp`) / `list-commands` | |
 | `source-file` (`source`) | `[path]` (Lua config) |
 | `command-prompt` | `-p prompt`, `-I initial`, `[template]` (`%%` is replaced by what you type) |
+| `choose-tree` | `-s` sessions, `-w` windows |
 | `copy-mode`, `detach-client` (`detach`), `find`, `show-settings` | client-only: bindings and prompt |
 | `widget`, `set-theme` | vtx extras: `widget cpu`, `set-theme Dracula` |
+
+**The chooser** (`prefix s` / `prefix w`, or `choose-tree`) lists every session and window over the current screen. As you move through it, vtx switches to the highlighted window for real, so the screen behind the list *is* the preview, at full size and live. `Enter` keeps it, and `Esc` puts every session back exactly as it was. Keys: `j/k` or arrows to move, `h/l` to fold/unfold, `0`-`9` to jump straight to a row, `x` to kill the selected window or session.
 
 **Targets** (`-t`) use tmux syntax: `%3` (pane id), `2` (window index or, for panes, pane index), `name` (window or session name), `session:window.pane`, and `+` / `-` / `!` for next / previous / last.
 
@@ -220,6 +229,9 @@ The default prefix key is **Ctrl-a** (like GNU screen). Press the prefix, releas
 | `:` | Command prompt (Up/Down for history, Ctrl-U clears, Esc cancels) |
 | `"` | Split vertical |
 | `%` | Split horizontal |
+| `s` | Choose a session (live preview, see below) |
+| `w` | Choose a window across all sessions |
+| `!` | Break the pane out into its own window |
 | `,` | Rename window |
 | `$` | Rename session |
 | `&` | Kill window |
@@ -228,6 +240,7 @@ The default prefix key is **Ctrl-a** (like GNU screen). Press the prefix, releas
 | `;` | Last pane |
 | `o` | Next pane |
 | `{` / `}` | Swap pane up / down |
+| `S` | Settings (theme picker) |
 | `\|` | Split horizontal (vim-style default) |
 | `-` | Split vertical (vim-style default) |
 | `x` | Kill pane |

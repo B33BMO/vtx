@@ -118,6 +118,8 @@ pub enum ClientMsg {
     KillServer,
     /// Run a tmux-style command line (`split-window -h ; select-pane -L`).
     Command { line: String },
+    /// Ask for the session/window tree (for the chooser).
+    GetTree,
 }
 
 /// Preset layout arrangements that can be cycled through.
@@ -178,6 +180,24 @@ pub enum ServerMsg {
     /// Result of a `Command`: output lines (`list-windows`,
     /// `display-message -p`) and/or an error.
     CommandResult { output: Vec<String>, error: Option<String> },
+    /// Every session and its windows, sorted by session id.
+    Tree { sessions: Vec<TreeSession>, attached: Option<SessionId> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeSession {
+    pub id: SessionId,
+    pub name: String,
+    pub active_window: usize,
+    pub windows: Vec<TreeWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeWindow {
+    pub name: String,
+    pub panes: usize,
+    /// Foreground command of the window's focused pane.
+    pub command: String,
 }
 
 /// A single styled segment of the status bar.
