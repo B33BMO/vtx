@@ -225,6 +225,8 @@ Enter copy mode to navigate scrollback with vim-like keys:
 | Scroll wheel | Scroll through scrollback buffer (auto-snaps back on new output) |
 | Drag a divider | Resize panes by moving the border |
 
+Programs that turn on mouse reporting (vim, htop, lazygit, fzf, ...) receive clicks, drags, and the wheel directly. Hold **Shift** to use vtx's own selection and context menu over them instead. Full-screen programs without mouse support (less, man) scroll with the wheel via arrow keys.
+
 ---
 
 ## Configuration

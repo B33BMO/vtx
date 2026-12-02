@@ -115,6 +115,9 @@ impl VtxClient {
 
         // Border drag state for divider resizing
         let mut border_dragging = false;
+        // Pane that received a forwarded mouse press; it keeps getting drag
+        // and release events until the button comes up, even off its edges.
+        let mut mouse_capture: Option<vtx_core::PaneId> = None;
         let mut border_drag_x: u16 = 0;
         let mut border_drag_y: u16 = 0;
         let mut border_drag_horizontal = false;
@@ -563,6 +566,54 @@ impl VtxClient {
                                     _ => {}
                                 }
                             } else {
+                                // Mouse passthrough: if the program in the pane
+                                // under the pointer asked for mouse events, send
+                                // them there instead of handling them ourselves.
+                                // Shift bypasses this so selection and the
+                                // context menu stay reachable (as in tmux).
+                                let target = if me.modifiers.contains(KeyModifiers::SHIFT)
+                                    || border_dragging
+                                    || mouse_dragging
+                                {
+                                    None
+                                } else {
+                                    last_frame.as_ref().and_then(|(panes, focused, ..)| {
+                                        let pane = match mouse_capture {
+                                            Some(id) => panes.iter().find(|p| p.id == id),
+                                            None => crate::mouse::pane_at(panes, me.column, me.row),
+                                        }?;
+                                        Some((pane.id, pane.x, pane.y, pane.cols, pane.rows, pane.modes, *focused))
+                                    })
+                                };
+                                if let Some((pid, px, py, pcols, prows, modes, focused)) = target {
+                                    let scroll_up = matches!(me.kind, MouseEventKind::ScrollUp);
+                                    let scroll = scroll_up || matches!(me.kind, MouseEventKind::ScrollDown);
+                                    if modes.mouse != vtx_core::ipc::MouseMode::Off {
+                                        match me.kind {
+                                            MouseEventKind::Down(_) => mouse_capture = Some(pid),
+                                            MouseEventKind::Up(_) => mouse_capture = None,
+                                            _ => {}
+                                        }
+                                        if matches!(me.kind, MouseEventKind::Down(_)) && pid != focused {
+                                            send_msg(&mut writer, &ClientMsg::FocusPane { pane: pid }).await?;
+                                        }
+                                        let col = me.column.saturating_sub(px).min(pcols.saturating_sub(1));
+                                        let row = me.row.saturating_sub(py).min(prows.saturating_sub(1));
+                                        if let Some(data) = crate::mouse::encode(&me, col, row, modes) {
+                                            send_msg(&mut writer, &ClientMsg::PaneInput { pane: pid, data }).await?;
+                                        }
+                                        continue;
+                                    }
+                                    if scroll && modes.alt_screen && scroll_offset == 0 {
+                                        let data = crate::mouse::alternate_scroll(scroll_up, modes.app_cursor, 3);
+                                        send_msg(&mut writer, &ClientMsg::PaneInput { pane: pid, data }).await?;
+                                        continue;
+                                    }
+                                }
+                                if matches!(me.kind, MouseEventKind::Up(_)) {
+                                    mouse_capture = None;
+                                }
+
                                 match me.kind {
                                     MouseEventKind::ScrollUp => {
                                         // Clear selection on scroll

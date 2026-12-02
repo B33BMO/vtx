@@ -2,6 +2,7 @@ use tracing::trace;
 use vte::{Params, Perform};
 
 use crate::grid::Grid;
+use vtx_core::ipc::MouseMode;
 
 /// Wraps a `Grid` and processes VT escape sequences via the `vte` crate.
 pub struct VtParser {
@@ -92,6 +93,11 @@ impl Perform for Grid {
                             1047 => self.enter_alt_screen(),
                             1048 => self.save_cursor(),
                             2004 => self.bracketed_paste = true,
+                            9 => self.mouse_mode = MouseMode::Press,
+                            1000 => self.mouse_mode = MouseMode::Normal,
+                            1002 => self.mouse_mode = MouseMode::ButtonMotion,
+                            1003 => self.mouse_mode = MouseMode::AnyMotion,
+                            1006 => self.mouse_sgr = true,
                             _ => {}
                         }
                     }
@@ -108,6 +114,10 @@ impl Perform for Grid {
                             1047 => self.leave_alt_screen(),
                             1048 => self.restore_cursor(),
                             2004 => self.bracketed_paste = false,
+                            // Resetting any tracking mode turns tracking off,
+                            // matching xterm.
+                            9 | 1000 | 1002 | 1003 => self.mouse_mode = MouseMode::Off,
+                            1006 => self.mouse_sgr = false,
                             _ => {}
                         }
                     }
@@ -374,5 +384,33 @@ impl Grid {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_modes_track_decset() {
+        let mut p = VtParser::new(10, 3);
+        assert_eq!(p.grid.mouse_mode, MouseMode::Off);
+        p.process(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(p.grid.mouse_mode, MouseMode::Normal);
+        assert!(p.grid.mouse_sgr);
+        p.process(b"\x1b[?1002h");
+        assert_eq!(p.grid.mouse_mode, MouseMode::ButtonMotion);
+        p.process(b"\x1b[?1002l\x1b[?1006l");
+        assert_eq!(p.grid.mouse_mode, MouseMode::Off);
+        assert!(!p.grid.mouse_sgr);
+    }
+
+    #[test]
+    fn input_modes_reflect_grid_state() {
+        let mut p = VtParser::new(10, 3);
+        p.process(b"\x1b[?1h\x1b[?1049h\x1b[?2004h\x1b[?1003h");
+        let m = p.grid.input_modes();
+        assert!(m.app_cursor && m.alt_screen && m.bracketed_paste);
+        assert_eq!(m.mouse, MouseMode::AnyMotion);
     }
 }

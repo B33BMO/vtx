@@ -1,4 +1,5 @@
 pub mod client;
+pub mod mouse;
 
 #[cfg(feature = "gpu")]
 pub mod gpu_attach;

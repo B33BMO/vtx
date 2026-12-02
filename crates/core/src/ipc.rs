@@ -52,6 +52,9 @@ pub enum ClientMsg {
     ResizePane { dir: Direction, amount: u16 },
     /// Kill the focused pane.
     KillPane,
+    /// Raw input for a specific pane (e.g. mouse reports for the pane under
+    /// the pointer, which may not be focused).
+    PaneInput { pane: PaneId, data: Vec<u8> },
     /// Open a new pane running an SSH connection.
     SshPane {
         host: String,
@@ -220,6 +223,35 @@ impl StyledStatus {
     }
 }
 
+/// Which mouse events the program in a pane asked to receive (DECSET 9,
+/// 1000, 1002, 1003). Later modes include everything earlier ones report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum MouseMode {
+    #[default]
+    Off,
+    /// X10 compatibility: button presses only.
+    Press,
+    /// Presses, releases, and wheel.
+    Normal,
+    /// Normal plus motion while a button is held.
+    ButtonMotion,
+    /// Normal plus all motion.
+    AnyMotion,
+}
+
+/// Terminal modes set by the program in a pane that change how the client
+/// should encode input destined for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputModes {
+    pub mouse: MouseMode,
+    /// SGR extended mouse encoding (DECSET 1006).
+    pub mouse_sgr: bool,
+    /// Application cursor keys (DECCKM): arrows send `ESC O x`, not `ESC [ x`.
+    pub app_cursor: bool,
+    pub alt_screen: bool,
+    pub bracketed_paste: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaneRender {
     pub id: PaneId,
@@ -234,6 +266,8 @@ pub struct PaneRender {
     /// Whether this pane is a floating overlay (popup).
     #[serde(default)]
     pub floating: bool,
+    #[serde(default)]
+    pub modes: InputModes,
 }
 
 /// Dimensions and position of a floating popup pane.

@@ -484,6 +484,15 @@ fn handle_message(
             }
             ServerMsg::Error { msg: "Pane not found".into() }
         }
+        ClientMsg::PaneInput { pane, data } => {
+            let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get_mut(&sid)) else {
+                return ServerMsg::Error { msg: "No session attached".into() };
+            };
+            if let Some(p) = session.active_window_mut().panes.get_mut(&pane) {
+                let _ = p.write_input(&data);
+            }
+            build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar)
+        }
         ClientMsg::KillPane => {
             if let Some(sid) = cs.attached_session {
                 if st.sessions.contains_key(&sid) {
@@ -1548,6 +1557,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
                     cursor_y: pane.parser.grid.cursor_y,
                     cursor_visible,
                     floating: false,
+                    modes: pane.parser.grid.input_modes(),
                 }]
             })
             .unwrap_or_default();
@@ -1594,6 +1604,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
                     cursor_y: pane.parser.grid.cursor_y,
                     cursor_visible,
                     floating: false,
+                    modes: pane.parser.grid.input_modes(),
                 }
             })
         })
@@ -1613,6 +1624,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
                 cursor_y: pane.parser.grid.cursor_y,
                 cursor_visible: pane.parser.grid.cursor_visible,
                 floating: true,
+                modes: pane.parser.grid.input_modes(),
             });
         }
     }
@@ -1638,6 +1650,8 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
                     cursor_y: 0,
                     cursor_visible: false,
                     floating: true,
+                    // Dying pane: never route input to it.
+                    modes: Default::default(),
                 });
             }
         }

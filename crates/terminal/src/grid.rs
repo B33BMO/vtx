@@ -33,6 +33,8 @@ pub struct Grid {
     pub bracketed_paste: bool,
     pub origin_mode: bool,
     pub application_cursor_keys: bool,
+    pub mouse_mode: vtx_core::ipc::MouseMode,
+    pub mouse_sgr: bool,
 
     // Alternate screen buffer
     alt_cells: Vec<Cell>,
@@ -79,6 +81,8 @@ impl Grid {
             bracketed_paste: false,
             origin_mode: false,
             application_cursor_keys: false,
+            mouse_mode: vtx_core::ipc::MouseMode::Off,
+            mouse_sgr: false,
             alt_cells: vec![Cell::default(); size],
             alt_cursor_x: 0,
             alt_cursor_y: 0,
@@ -88,6 +92,17 @@ impl Grid {
             pending_responses: Vec::new(),
             scrollback: VecDeque::new(),
             scrollback_limit: 100_000,
+        }
+    }
+
+    /// Input-encoding modes the client needs to talk to this pane's program.
+    pub fn input_modes(&self) -> vtx_core::ipc::InputModes {
+        vtx_core::ipc::InputModes {
+            mouse: self.mouse_mode,
+            mouse_sgr: self.mouse_sgr,
+            app_cursor: self.application_cursor_keys,
+            alt_screen: self.using_alt_screen,
+            bracketed_paste: self.bracketed_paste,
         }
     }
 
