@@ -199,7 +199,10 @@ impl VtxClient {
                     crossterm::event::EnableMouseCapture
                 );
 
-                loop {
+                // `abort()` can't stop a blocking task, and the runtime waits
+                // for it on shutdown, so exit on our own once the attach loop
+                // drops the receiver (detach, session end, server gone).
+                while !tx.is_closed() {
                     if event::poll(Duration::from_millis(8)).unwrap_or(false) {
                         match event::read() {
                             Ok(Event::Key(ke)) => {
@@ -1179,6 +1182,7 @@ impl VtxClient {
         }
 
         drop(renderer);
+        drop(event_rx); // signals the input thread to stop
         input_handle.abort();
         server_reader_handle.abort();
         Ok(())
