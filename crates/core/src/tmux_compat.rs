@@ -25,6 +25,8 @@ pub struct TmuxConfig {
     pub mouse: Option<bool>,
     /// Base index for windows.
     pub base_index: Option<usize>,
+    /// Base index for panes.
+    pub pane_base_index: Option<usize>,
     /// Keybindings as (modifier, key, action) tuples, compatible with
     /// the Lua config system's `vtx.bind(modifier, key, action)` format.
     /// Actions are tmux command lines.
@@ -107,6 +109,12 @@ impl TmuxConfig {
         if let Some(n) = self.scrollback {
             cfg.scrollback = n;
         }
+        if let Some(n) = self.base_index {
+            cfg.base_index = n;
+        }
+        if let Some(n) = self.pane_base_index {
+            cfg.pane_base_index = n;
+        }
         for (modifier, key, action) in &self.bindings {
             // Later bindings for the same key replace earlier ones.
             cfg.bindings.retain(|b| !(b.modifier == *modifier && b.key == *key));
@@ -150,6 +158,11 @@ fn parse_set(args: &[String], config: &mut TmuxConfig, ln: usize) {
         "base-index" => {
             if let Ok(n) = value.parse::<usize>() {
                 config.base_index = Some(n);
+            }
+        }
+        "pane-base-index" => {
+            if let Ok(n) = value.parse::<usize>() {
+                config.pane_base_index = Some(n);
             }
         }
         "mouse" => match value.as_str() {

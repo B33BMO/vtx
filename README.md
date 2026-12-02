@@ -214,6 +214,8 @@ When you run `vtx <command>` from inside a pane, vtx works out which pane you ty
 
 **Formats** expand in `display-message`, `-c`, `rename-*` and `run-shell`: `#{session_name}`, `#{window_index}`, `#{window_name}`, `#{pane_id}`, `#{pane_index}`, `#{pane_current_path}`, `#{pane_current_command}`, `#{pane_width}`, `#{pane_height}`, `#{pane_title}`, `#{host}`, conditionals like `#{?window_zoomed_flag,[Z],}`, and the short forms `#S #W #I #P #D #T #H #h ##`.
 
+**Window names** follow the program running in the window's focused pane (`vim`, `htop`, `ssh`), like tmux's automatic-rename. Renaming a window (`prefix ,`, `rename-window`, `new-window -n`) fixes its name; renaming it to an empty name turns automatic naming back on.
+
 Panes get `VTX=1` in their environment so shells and scripts can tell they're inside vtx.
 
 ---
@@ -377,6 +379,8 @@ vtx.bind("prefix", "r", "source-config")
 | `vtx.status_fg` | hex string | `"#7aa2f7"` | Status bar default foreground |
 | `vtx.status_left` | table | Tokyo Night theme | Left status bar segments |
 | `vtx.status_right` | table | Tokyo Night theme | Right status bar segments |
+| `vtx.base_index` | number | `0` | Number of the first window (tmux `base-index`) |
+| `vtx.pane_base_index` | number | `0` | Number of the first pane (tmux `pane-base-index`) |
 
 ### Available Binding Actions
 
@@ -437,7 +441,7 @@ vtx.status_bg = "#1a1b26"
 
 `source-file` (and `vtx source --file`) also reads any non-`.lua` file as a tmux config.
 
-Imported: `prefix`, `default-shell`, `history-limit`, and every `bind` / `unbind` (`-n`, `-r`, `-T root`/`prefix`, `\;` chains, `\` line continuations). A binding keeps its tmux command line, so anything in the [command list](#commands) works as-is. Lines vtx can't use yet (other options, `-T copy-mode-vi` tables, `run`) are skipped and logged by the server.
+Imported: `prefix`, `default-shell`, `history-limit`, `base-index`, `pane-base-index`, and every `bind` / `unbind` (`-n`, `-r`, `-T root`/`prefix`, `\;` chains, `\` line continuations). A binding keeps its tmux command line, so anything in the [command list](#commands) works as-is. Lines vtx can't use yet (other options, `-T copy-mode-vi` tables, `run`) are skipped and logged by the server.
 
 Key matching follows tmux: `bind R` and `bind r` are different keys, and `M-H`, `M-S-h` and `vtx.bind("alt", "H", ...)` all mean Alt+Shift+h. When two bindings use the same key, the later one wins.
 

@@ -17,6 +17,9 @@ pub struct Window {
     pub popup: Option<(PaneId, PopupRect)>,
     /// The current layout preset applied to this window, if any.
     pub current_preset: Option<LayoutPreset>,
+    /// Name the window after its focused pane's running program (tmux's
+    /// automatic-rename). Cleared when the window is renamed explicitly.
+    pub auto_name: bool,
 }
 
 pub struct Session {
@@ -52,13 +55,14 @@ impl Session {
             .as_secs();
 
         let window = Window {
-            name: "zsh".to_string(),
+            name: String::new(),
             layout: LayoutNode::single(pane_id),
             panes,
             focused_pane: pane_id,
             zoomed_pane: None,
             popup: None,
             current_preset: None,
+            auto_name: true,
         };
 
         Session {

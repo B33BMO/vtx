@@ -33,13 +33,14 @@ pub struct Chooser {
     touched: HashMap<SessionId, usize>,
     /// What the client is currently showing.
     showing: (SessionId, usize),
+    /// Number of the first window (tmux base-index). Indices here are
+    /// 0-based; this only affects display and the targets sent.
+    base: usize,
 }
 
 pub const FOOTER: &str = "↑↓ move  ←→ fold  enter select  x kill  esc cancel";
 
-fn target(sid: SessionId, win: usize) -> String {
-    quote(&format!("${}:{}", sid.0, win))
-}
+
 
 impl Chooser {
     /// `windows_expanded`: start with every session's windows listed
@@ -54,9 +55,20 @@ impl Chooser {
             origin: (attached, active),
             touched: HashMap::from([(attached, active)]),
             showing: (attached, active),
+            base: 0,
         };
         c.selected = c.row_of(c.origin).unwrap_or(0);
         c
+    }
+
+    pub fn with_base(mut self, base: usize) -> Self {
+        self.base = base;
+        self
+    }
+
+    /// Command-line target for a window (numbered from `base`).
+    fn target(&self, sid: SessionId, win: usize) -> String {
+        quote(&format!("${}:{}", sid.0, win + self.base))
     }
 
     /// Replace the tree (after a kill), keeping state consistent with it.
@@ -124,7 +136,7 @@ impl Chooser {
             self.touched.entry(t.0).or_insert(s.active_window);
         }
         self.showing = t;
-        Some(format!("switch-client -t {}", target(t.0, t.1)))
+        Some(format!("switch-client -t {}", self.target(t.0, t.1)))
     }
 
     pub fn move_by(&mut self, delta: isize) -> Option<String> {
@@ -168,12 +180,12 @@ impl Chooser {
         let mut cmds: Vec<String> = self
             .touched
             .iter()
-            .map(|(sid, w)| format!("select-window -t {}", target(*sid, *w)))
+            .map(|(sid, w)| format!("select-window -t {}", self.target(*sid, *w)))
             .collect();
         cmds.sort(); // deterministic order
-        cmds.push(format!("switch-client -t {}", target(self.origin.0, self.origin.1)));
+        cmds.push(format!("switch-client -t {}", self.target(self.origin.0, self.origin.1)));
         if to != self.origin {
-            cmds.push(format!("switch-client -t {}", target(to.0, to.1)));
+            cmds.push(format!("switch-client -t {}", self.target(to.0, to.1)));
         }
         cmds.join(" ; ")
     }
@@ -193,7 +205,7 @@ impl Chooser {
     /// shown, move off it first so the client isn't detached.
     pub fn kill(&self) -> Option<String> {
         match self.selected_row()? {
-            Row::Window(i, w) => Some(format!("kill-window -t {}", target(self.tree[i].id, w))),
+            Row::Window(i, w) => Some(format!("kill-window -t {}", self.target(self.tree[i].id, w))),
             Row::Session(i) => {
                 let id = self.tree[i].id;
                 let kill = format!("kill-session -t {}", quote(&format!("${}", id.0)));
@@ -206,7 +218,7 @@ impl Chooser {
                     self.tree.iter().find(|s| s.id != id).map(|s| (s.id, s.active_window))
                 };
                 Some(match refuge {
-                    Some((sid, w)) => format!("switch-client -t {} ; {kill}", target(sid, w)),
+                    Some((sid, w)) => format!("switch-client -t {} ; {kill}", self.target(sid, w)),
                     None => kill, // last session: killing it detaches, as in tmux
                 })
             }
@@ -238,7 +250,7 @@ impl Chooser {
                         let flag = if current { "*" } else { " " };
                         let panes = if win.panes == 1 { String::new() } else { format!("  [{} panes]", win.panes) };
                         OverlayRow {
-                            text: format!("{key}    {w}: {}{flag}  {}{panes}", win.name, win.command),
+                            text: format!("{key}    {}: {}{flag}  {}{panes}", w + self.base, win.name, win.command),
                             dim: !current,
                             marked: (s.id, w) == self.origin,
                         }
@@ -316,6 +328,13 @@ mod tests {
         c.collapse();
         assert_eq!(c.rows()[c.selected], Row::Session(1));
         assert_eq!(c.rows().len(), 2);
+    }
+
+    #[test]
+    fn base_index_shifts_targets_and_labels() {
+        let mut c = Chooser::new(tree(), SessionId(0), true).with_base(1);
+        assert_eq!(c.move_by(-1).as_deref(), Some("switch-client -t $0:1"));
+        assert!(c.overlay_rows()[1].text.contains("1: a"));
     }
 
     #[test]

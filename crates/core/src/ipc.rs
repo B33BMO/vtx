@@ -11,10 +11,17 @@ pub struct SavedPane {
     pub command: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Saved state of a window for session resurrect.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedWindow {
     pub name: String,
+    /// Older saves lack this; their names were almost always automatic.
+    #[serde(default = "default_true")]
+    pub auto_name: bool,
     pub panes: Vec<SavedPane>,
     pub layout: String, // serialized layout JSON
     pub focused_pane: u32,
@@ -181,7 +188,13 @@ pub enum ServerMsg {
     /// `display-message -p`) and/or an error.
     CommandResult { output: Vec<String>, error: Option<String> },
     /// Every session and its windows, sorted by session id.
-    Tree { sessions: Vec<TreeSession>, attached: Option<SessionId> },
+    Tree {
+        sessions: Vec<TreeSession>,
+        attached: Option<SessionId>,
+        /// Number of the first window (tmux base-index), for display and targets.
+        #[serde(default)]
+        base_index: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

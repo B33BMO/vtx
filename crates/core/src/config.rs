@@ -23,6 +23,10 @@ pub struct Config {
     /// Animation settings
     #[serde(default)]
     pub animations: lua_config::AnimationConfig,
+    #[serde(default)]
+    pub base_index: usize,
+    #[serde(default)]
+    pub pane_base_index: usize,
 }
 
 impl Default for Config {
@@ -40,6 +44,8 @@ impl Default for Config {
             bindings: lua_cfg.bindings,
             status_bar: lua_cfg.status_bar,
             animations: lua_cfg.animations,
+            base_index: lua_cfg.base_index,
+            pane_base_index: lua_cfg.pane_base_index,
         }
     }
 }
@@ -55,6 +61,8 @@ impl Config {
         self.bindings = lua_cfg.bindings;
         self.status_bar = lua_cfg.status_bar;
         self.animations = lua_cfg.animations;
+        self.base_index = lua_cfg.base_index;
+        self.pane_base_index = lua_cfg.pane_base_index;
     }
 }
 

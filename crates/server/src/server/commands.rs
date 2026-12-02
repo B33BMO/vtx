@@ -145,7 +145,8 @@ fn find_session(st: &ServerState, name: &str) -> Result<SessionId, String> {
         .ok_or_else(|| format!("can't find session: {name}"))
 }
 
-fn find_window(s: &Session, spec: &str, current: usize) -> Result<usize, String> {
+/// Window `spec` in `s`; numbers count from `base` (tmux base-index).
+fn find_window(s: &Session, spec: &str, current: usize, base: usize) -> Result<usize, String> {
     let n = s.windows.len();
     let idx = match spec {
         "" => current,
@@ -155,7 +156,7 @@ fn find_window(s: &Session, spec: &str, current: usize) -> Result<usize, String>
         "^" => 0,
         "$" => n - 1,
         _ => match spec.parse::<usize>() {
-            Ok(i) => i,
+            Ok(i) => i.checked_sub(base).ok_or_else(|| format!("can't find window: {spec}"))?,
             Err(_) => s
                 .windows
                 .iter()
@@ -166,7 +167,8 @@ fn find_window(s: &Session, spec: &str, current: usize) -> Result<usize, String>
     if idx < n { Ok(idx) } else { Err(format!("can't find window: {spec}")) }
 }
 
-fn find_pane(w: &Window, spec: &str, current: PaneId, last: Option<PaneId>) -> Result<PaneId, String> {
+/// Pane `spec` in `w`; numbers count from `base` (tmux pane-base-index).
+fn find_pane(w: &Window, spec: &str, current: PaneId, last: Option<PaneId>, base: usize) -> Result<PaneId, String> {
     let ids = w.layout.pane_ids();
     let pos = ids.iter().position(|p| *p == current).unwrap_or(0);
     let id = match spec {
@@ -179,6 +181,7 @@ fn find_pane(w: &Window, spec: &str, current: PaneId, last: Option<PaneId>) -> R
                 PaneId(id)
             } else {
                 let i: usize = spec.parse().map_err(|_| format!("can't find pane: {spec}"))?;
+                let i = i.checked_sub(base).ok_or_else(|| format!("can't find pane: {spec}"))?;
                 *ids.get(i).ok_or_else(|| format!("can't find pane: {spec}"))?
             }
         }
@@ -233,10 +236,10 @@ fn resolve_pane(st: &ServerState, ctx: Ctx, target: Option<&str>) -> Result<Ctx,
     };
     let s = st.sessions.get(&sid).ok_or("session gone")?;
     let current_win = if sid == ctx.sid { ctx.win } else { s.active_window };
-    let win = find_window(s, win_part, current_win)?;
+    let win = find_window(s, win_part, current_win, st.config.base_index)?;
     let w = &s.windows[win];
     let current_pane = if sid == ctx.sid && win == ctx.win { ctx.pane } else { w.focused_pane };
-    let pane = find_pane(w, pane_part.unwrap_or(""), current_pane, s.last_pane)?;
+    let pane = find_pane(w, pane_part.unwrap_or(""), current_pane, s.last_pane, st.config.pane_base_index)?;
     Ok(Ctx { sid, win, pane })
 }
 
@@ -246,7 +249,7 @@ fn resolve_window(st: &ServerState, ctx: Ctx, target: Option<&str>) -> Result<Ct
     match target {
         Some(t) if !t.contains(':') && !t.starts_with('%') && !t.starts_with('$') => {
             let s = st.sessions.get(&ctx.sid).ok_or("session gone")?;
-            match find_window(s, t, ctx.win) {
+            match find_window(s, t, ctx.win, st.config.base_index) {
                 Ok(win) => Ok(Ctx { sid: ctx.sid, win, pane: s.windows[win].focused_pane }),
                 // Fall back to a session name, as tmux does.
                 Err(e) => match find_session(st, t) {
@@ -280,13 +283,13 @@ fn format_var(st: &ServerState, ctx: Ctx, name: &str) -> Option<String> {
         "session_name" => s.name.clone(),
         "session_id" => format!("${}", ctx.sid.0),
         "session_windows" => s.windows.len().to_string(),
-        "window_index" => ctx.win.to_string(),
+        "window_index" => (ctx.win + st.config.base_index).to_string(),
         "window_name" => w.name.clone(),
         "window_panes" => w.layout.pane_ids().len().to_string(),
         "window_active" => bool_str(ctx.win == s.active_window),
         "window_zoomed_flag" => bool_str(w.zoomed_pane.is_some()),
         "pane_id" => format!("%{}", ctx.pane.0),
-        "pane_index" => w.layout.pane_ids().iter().position(|id| *id == ctx.pane)?.to_string(),
+        "pane_index" => (w.layout.pane_ids().iter().position(|id| *id == ctx.pane)? + st.config.pane_base_index).to_string(),
         "pane_active" => bool_str(w.focused_pane == ctx.pane),
         "pane_width" => p?.parser.grid.cols.to_string(),
         "pane_height" => p?.parser.grid.rows.to_string(),
@@ -510,8 +513,10 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 .as_deref()
                 .and_then(|c| c.split_whitespace().next())
                 .unwrap_or(&shell);
+            let auto_name = name.is_none();
             let name = name.unwrap_or_else(|| basename(default_name));
             s.windows.push(Window {
+                auto_name,
                 name,
                 layout: vtx_layout::LayoutNode::single(new_id),
                 panes: HashMap::from([(new_id, p)]),
@@ -587,7 +592,10 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
         Command::RenameWindow { target, name } => {
             let t = resolve_window(st, ctx, target.as_deref())?;
             let name = expand(st, t, &name);
-            st.sessions.get_mut(&t.sid).ok_or("session gone")?.windows[t.win].name = name;
+            let w = &mut st.sessions.get_mut(&t.sid).ok_or("session gone")?.windows[t.win];
+            // An empty name hands naming back to automatic-rename.
+            w.auto_name = name.is_empty();
+            w.name = name;
         }
         Command::RenameSession { target, name } => {
             let sid = resolve_session(st, ctx, target.as_deref())?;
@@ -703,19 +711,21 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
         Command::ListWindows { target } => {
             let sid = resolve_session(st, ctx, target.as_deref())?;
             let s = &st.sessions[&sid];
+            let base = st.config.base_index;
             out.output = s
                 .windows
                 .iter()
                 .enumerate()
                 .map(|(i, w)| {
                     let flag = if i == s.active_window { "*" } else if Some(i) == s.last_window { "-" } else { "" };
-                    format!("{i}: {}{flag} ({} panes)", w.name, w.layout.pane_ids().len())
+                    format!("{}: {}{flag} ({} panes)", i + base, w.name, w.layout.pane_ids().len())
                 })
                 .collect();
         }
         Command::ListPanes { target } => {
             let t = resolve_window(st, ctx, target.as_deref())?;
             let w = &st.sessions[&t.sid].windows[t.win];
+            let base = st.config.pane_base_index;
             out.output = w
                 .layout
                 .pane_ids()
@@ -725,7 +735,8 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                     let p = w.panes.get(id)?;
                     let active = if *id == w.focused_pane { " (active)" } else { "" };
                     Some(format!(
-                        "{i}: [{}x{}] %{} {}{active}",
+                        "{}: [{}x{}] %{} {}{active}",
+                        i + base,
                         p.parser.grid.cols,
                         p.parser.grid.rows,
                         id.0,
@@ -741,9 +752,11 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 return Err("can't break with only one pane".into());
             }
             let (pane, _) = s.take_pane(src.win, src.pane).ok_or("pane gone")?;
+            let auto_name = name.is_none();
             let name = name.unwrap_or_else(|| pane.current_command().unwrap_or_else(|| basename(&shell)));
             let id = pane.id;
             s.windows.push(Window {
+                auto_name,
                 name,
                 layout: vtx_layout::LayoutNode::single(id),
                 panes: HashMap::from([(id, pane)]),
@@ -867,6 +880,7 @@ fn execute(st: &mut ServerState, cs: &mut ClientState, cmd: Command, out: &mut O
                 .map_err(|e| e.to_string())?;
             let mut session = Session::new(sid, name, pane);
             session.area = (cols, rows);
+            session.windows[0].auto_name = window_name.is_none();
             session.windows[0].name = window_name.unwrap_or_else(|| {
                 basename(command.as_deref().and_then(|c| c.split_whitespace().next()).unwrap_or(&shell))
             });
@@ -999,8 +1013,10 @@ mod tests {
             zoomed_pane: None,
             popup: None,
             current_preset: None,
+            auto_name: false,
         });
         s.windows[0].name = "code".into();
+        s.windows[0].auto_name = false;
         s.windows[0].focused_pane = PaneId(1);
         st.sessions.insert(SessionId(0), s);
         st.next_session_id = 1;
@@ -1106,6 +1122,20 @@ mod tests {
         // Killing your own session detaches you.
         assert!(matches!(run(&mut st, &mut cs, "kill-session"), ServerMsg::Detached));
         assert!(st.sessions.is_empty());
+    }
+
+    #[test]
+    fn base_index_shifts_numbers() {
+        let (mut st, mut cs) = setup();
+        st.config.base_index = 1;
+        st.config.pane_base_index = 1;
+        assert_eq!(ok(&mut st, &mut cs, "lsw"), vec!["1: code* (2 panes)", "2: logs (1 panes)"]);
+        ok(&mut st, &mut cs, "select-window -t 2");
+        assert_eq!(st.sessions[&SessionId(0)].active_window, 1);
+        assert_eq!(err(&mut st, &mut cs, "select-window -t 0"), "can't find window: 0");
+        ok(&mut st, &mut cs, "select-window -t 1 ; select-pane -t 2");
+        assert_eq!(st.sessions[&SessionId(0)].windows[0].focused_pane, PaneId(2));
+        assert_eq!(ok(&mut st, &mut cs, "display -p '#I.#P'"), vec!["1.2"]);
     }
 
     #[test]

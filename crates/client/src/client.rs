@@ -450,10 +450,10 @@ impl VtxClient {
                             info!("Config reloaded — prefix: ctrl-{new_prefix}");
                         }
                         Some(ServerMsg::Detached) => break,
-                        Some(ServerMsg::Tree { sessions, attached }) => {
+                        Some(ServerMsg::Tree { sessions, attached, base_index }) => {
                             if let Some(expanded) = chooser_pending.take() {
                                 if let Some(a) = attached {
-                                    chooser = Some(crate::chooser::Chooser::new(sessions, a, expanded));
+                                    chooser = Some(crate::chooser::Chooser::new(sessions, a, expanded).with_base(base_index));
                                 }
                             } else if let Some(c) = chooser.as_mut() {
                                 c.update(sessions, attached);

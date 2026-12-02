@@ -129,6 +129,10 @@ pub struct LuaConfig {
     pub bindings: Vec<KeyBinding>,
     pub status_bar: StatusBarConfig,
     pub animations: AnimationConfig,
+    /// Number of the first window / first pane (tmux base-index,
+    /// pane-base-index).
+    pub base_index: usize,
+    pub pane_base_index: usize,
 }
 
 impl Default for LuaConfig {
@@ -142,6 +146,8 @@ impl Default for LuaConfig {
             bindings: default_bindings(),
             status_bar: StatusBarConfig::default(),
             animations: AnimationConfig::default(),
+            base_index: 0,
+            pane_base_index: 0,
         }
     }
 }
@@ -341,6 +347,17 @@ fn eval_lua(source: &str) -> LuaResult<LuaConfig> {
                     if let LuaValue::Table(tbl) = value {
                         if let Ok(segments) = parse_segment_defs(&tbl) {
                             c.status_bar.right = segments;
+                        }
+                    }
+                }
+                "base_index" | "pane_base_index" => {
+                    if let LuaValue::Integer(n) = value
+                        && (0..=1000).contains(&n)
+                    {
+                        if key == "base_index" {
+                            c.base_index = n as usize;
+                        } else {
+                            c.pane_base_index = n as usize;
                         }
                     }
                 }

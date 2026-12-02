@@ -130,10 +130,17 @@ impl VtxServer {
         let drain_state = Arc::clone(&self.state);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(8));
+            let mut ticks: u32 = 0;
             loop {
                 interval.tick().await;
+                ticks = ticks.wrapping_add(1);
                 let mut st = drain_state.lock().await;
                 let mut drained = drain_all_sessions(&mut st);
+                // Automatic window names cost a couple of /proc reads per
+                // window, so refresh them twice a second, not every tick.
+                if ticks % 60 == 0 {
+                    drained |= refresh_window_names(&mut st);
+                }
                 drained |= reap_dead_panes(&mut st);
                 drained |= update_status_messages(&mut st);
                 let now = std::time::Instant::now();
@@ -239,7 +246,7 @@ async fn handle_client(
                     let json = {
                         let st = state.lock().await;
                         st.sessions.get(&sid).map(|session| {
-                            let msg = build_render_msg_scrolled(session, cs.cols, cs.rows, cs.scroll_offset, &st.config.status_bar, Some(&st.animations));
+                            let msg = build_render_msg_scrolled(session, cs.cols, cs.rows, cs.scroll_offset, &st.config, Some(&st.animations));
                             let mut json = serde_json::to_string(&msg).unwrap();
                             json.push('\n');
                             json
@@ -265,7 +272,12 @@ async fn handle_client(
                         let response = {
                             let mut st = state.lock().await;
                             let is_command = matches!(msg, ClientMsg::Command { .. });
+                            let is_typing = matches!(msg, ClientMsg::Input { .. } | ClientMsg::PaneInput { .. } | ClientMsg::ScrollBack { .. });
                             let response = handle_message(&mut st, &mut cs, msg);
+                            if !is_typing {
+                                // Name new windows now rather than at the next refresh.
+                                refresh_window_names(&mut st);
+                            }
                             if let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get_mut(&sid)) {
                                 session.area = (cs.cols, cs.rows.saturating_sub(1));
                                 // Size panes of a newly selected window, which
@@ -410,7 +422,7 @@ fn handle_message(
                     if let Some(pane) = win.panes.get_mut(&target) {
                         let _ = pane.write_input(&data);
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -444,7 +456,7 @@ fn handle_message(
                             let _ = pane.resize(popup_cols, popup_rows);
                         }
                     }
-                    return build_render_msg(session, cols, rows, &st.config.status_bar);
+                    return build_render_msg(session, cols, rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -482,7 +494,7 @@ fn handle_message(
                             });
                             process_plugin_actions(st, cs, actions);
                             if let Some(session) = st.sessions.get(&sid) {
-                                return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                                return build_render_msg(session, cs.cols, cs.rows, &st.config);
                             }
                             return ServerMsg::Error { msg: "Session lost".into() };
                         }
@@ -501,7 +513,7 @@ fn handle_message(
                     if let Some(next) = win.layout.find_neighbor(area, win.focused_pane, dir) {
                         win.focused_pane = next;
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -512,7 +524,7 @@ fn handle_message(
                     let win = session.active_window_mut();
                     if win.panes.contains_key(&pane) {
                         win.focused_pane = pane;
-                        return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                        return build_render_msg(session, cs.cols, cs.rows, &st.config);
                     }
                 }
             }
@@ -543,7 +555,7 @@ fn handle_message(
                         .collect(),
                 })
                 .collect();
-            ServerMsg::Tree { sessions, attached: cs.attached_session }
+            ServerMsg::Tree { sessions, attached: cs.attached_session, base_index: st.config.base_index }
         }
         ClientMsg::PaneInput { pane, data } => {
             let Some(session) = cs.attached_session.and_then(|sid| st.sessions.get_mut(&sid)) else {
@@ -552,7 +564,7 @@ fn handle_message(
             if let Some(p) = session.active_window_mut().panes.get_mut(&pane) {
                 let _ = p.write_input(&data);
             }
-            build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar)
+            build_render_msg(session, cs.cols, cs.rows, &st.config)
         }
         ClientMsg::KillPane => {
             if let Some(sid) = cs.attached_session {
@@ -637,7 +649,7 @@ fn handle_message(
                                 Some(s) => s,
                                 None => return ServerMsg::Detached,
                             };
-                            return build_render_msg_scrolled(session, cs.cols, cs.rows, 0, &st.config.status_bar, Some(&st.animations));
+                            return build_render_msg_scrolled(session, cs.cols, cs.rows, 0, &st.config, Some(&st.animations));
                         }
                     }
 
@@ -675,7 +687,7 @@ fn handle_message(
                         if session.active_window >= session.windows.len() {
                             session.active_window = session.windows.len() - 1;
                         }
-                        return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                        return build_render_msg(session, cs.cols, cs.rows, &st.config);
                     }
 
                     // Remove from layout tree (collapses the split node)
@@ -693,7 +705,7 @@ fn handle_message(
                             let _ = pane.resize(rect.cols, rect.rows);
                         }
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -719,7 +731,7 @@ fn handle_message(
                             let _ = pane.resize(rect.cols, rect.rows);
                         }
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -752,7 +764,7 @@ fn handle_message(
                                     let _ = p.resize(rect.cols, rect.rows);
                                 }
                             }
-                            return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                            return build_render_msg(session, cs.cols, cs.rows, &st.config);
                         }
                         Err(e) => return ServerMsg::Error { msg: e.to_string() },
                     }
@@ -781,7 +793,7 @@ fn handle_message(
                                     let _ = p.resize(rect.cols, rect.rows);
                                 }
                             }
-                            return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                            return build_render_msg(session, cs.cols, cs.rows, &st.config);
                         }
                         Err(e) => return ServerMsg::Error { msg: e.to_string() },
                     }
@@ -795,7 +807,7 @@ fn handle_message(
             cs.scroll_offset = offset;
             if let Some(sid) = cs.attached_session {
                 if let Some(session) = st.sessions.get(&sid) {
-                    return build_render_msg_scrolled(session, cs.cols, cs.rows, offset, &st.config.status_bar, None);
+                    return build_render_msg_scrolled(session, cs.cols, cs.rows, offset, &st.config, None);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -824,7 +836,7 @@ fn handle_message(
                             let _ = pane.resize(cs.cols, pane_rows);
                         }
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -889,7 +901,7 @@ fn handle_message(
                                 cols: popup_cols,
                                 rows: popup_rows,
                             }));
-                            return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                            return build_render_msg(session, cs.cols, cs.rows, &st.config);
                         }
                         Err(e) => return ServerMsg::Error { msg: e.to_string() },
                     }
@@ -904,7 +916,7 @@ fn handle_message(
                     if let Some((popup_id, _)) = win.popup.take() {
                         win.panes.remove(&popup_id);
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -916,10 +928,12 @@ fn handle_message(
                     let pane_rows = cs.rows.saturating_sub(1);
                     match Pane::spawn(new_id, cs.cols, pane_rows, &st.config.default_shell) {
                         Ok(pane) => {
-                            let window_name = name.unwrap_or_else(|| "zsh".to_string());
+                            let auto_name = name.is_none();
+                            let window_name = name.unwrap_or_default();
                             let mut panes = HashMap::new();
                             panes.insert(new_id, pane);
                             let window = crate::session::Window {
+                                auto_name,
                                 name: window_name,
                                 layout: vtx_layout::LayoutNode::single(new_id),
                                 panes,
@@ -938,7 +952,7 @@ fn handle_message(
                             });
                             process_plugin_actions(st, cs, actions);
                             if let Some(session) = st.sessions.get(&sid) {
-                                return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                                return build_render_msg(session, cs.cols, cs.rows, &st.config);
                             }
                             return ServerMsg::Error { msg: "Session lost".into() };
                         }
@@ -954,7 +968,7 @@ fn handle_message(
                     if session.windows.len() > 1 {
                         session.active_window = (session.active_window + 1) % session.windows.len();
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -969,7 +983,7 @@ fn handle_message(
                             session.active_window -= 1;
                         }
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -980,7 +994,7 @@ fn handle_message(
                     if index < session.windows.len() {
                         session.active_window = index;
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -988,8 +1002,10 @@ fn handle_message(
         ClientMsg::RenameWindow { name } => {
             if let Some(sid) = cs.attached_session {
                 if let Some(session) = st.sessions.get_mut(&sid) {
-                    session.active_window_mut().name = name;
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    let w = session.active_window_mut();
+                    w.auto_name = name.is_empty();
+                    w.name = name;
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -1016,7 +1032,7 @@ fn handle_message(
                             let _ = pane.resize(rect.cols, rect.rows);
                         }
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -1038,7 +1054,7 @@ fn handle_message(
                             let _ = pane.resize(rect.cols, rect.rows);
                         }
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -1059,7 +1075,7 @@ fn handle_message(
                             let _ = pane.resize(rect.cols, rect.rows);
                         }
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -1082,7 +1098,7 @@ fn handle_message(
                             }
                         }
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -1107,7 +1123,7 @@ fn handle_message(
                         }
                         Err(e) => return ServerMsg::Error { msg: e.to_string() },
                     }
-                    return build_render_msg(session, cs.cols, cs.rows, &st.config.status_bar);
+                    return build_render_msg(session, cs.cols, cs.rows, &st.config);
                 }
             }
             ServerMsg::Error { msg: "No session attached".into() }
@@ -1271,7 +1287,8 @@ fn process_plugin_actions(
                             let mut panes = HashMap::new();
                             panes.insert(new_id, pane);
                             let window = crate::session::Window {
-                                name: name.unwrap_or_else(|| "zsh".to_string()),
+                                auto_name: name.is_none(),
+                                name: name.unwrap_or_default(),
                                 layout: vtx_layout::LayoutNode::single(new_id),
                                 panes,
                                 focused_pane: new_id,
@@ -1324,7 +1341,9 @@ fn process_plugin_actions(
             PluginAction::RenameWindow { name } => {
                 if let Some(sid) = cs.attached_session {
                     if let Some(session) = st.sessions.get_mut(&sid) {
-                        session.active_window_mut().name = name;
+                        let w = session.active_window_mut();
+                        w.auto_name = name.is_empty();
+                        w.name = name;
                     }
                 }
             }
@@ -1423,6 +1442,7 @@ fn save_session_to_disk(session: &Session) -> std::result::Result<(), String> {
         let layout_json = serde_json::to_string(&win.layout)
             .map_err(|e| format!("layout serialize: {e}"))?;
         saved_windows.push(SavedWindow {
+            auto_name: win.auto_name,
             name: win.name.clone(),
             panes: saved_panes,
             layout: layout_json,
@@ -1532,6 +1552,7 @@ fn restore_session_from_disk(
             .unwrap_or_else(|_| vtx_layout::LayoutNode::single(first_id));
 
         let win = crate::session::Window {
+            auto_name: saved_win.auto_name,
             name: saved_win.name.clone(),
             layout,
             panes,
@@ -1581,11 +1602,11 @@ fn list_saved_sessions() -> std::result::Result<Vec<String>, String> {
     Ok(names)
 }
 
-fn build_render_msg(session: &Session, cols: u16, total_rows: u16, status_cfg: &vtx_core::lua_config::StatusBarConfig) -> ServerMsg {
-    build_render_msg_scrolled(session, cols, total_rows, 0, status_cfg, None)
+fn build_render_msg(session: &Session, cols: u16, total_rows: u16, cfg: &Config) -> ServerMsg {
+    build_render_msg_scrolled(session, cols, total_rows, 0, cfg, None)
 }
 
-fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scroll_offset: i32, status_cfg: &vtx_core::lua_config::StatusBarConfig, anim: Option<&AnimationRegistry>) -> ServerMsg {
+fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scroll_offset: i32, cfg: &Config, anim: Option<&AnimationRegistry>) -> ServerMsg {
     let pane_area_rows = total_rows.saturating_sub(1);
     let offset = scroll_offset.max(0) as usize;
     let win = session.active_window();
@@ -1623,7 +1644,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
             })
             .unwrap_or_default();
 
-        let status = build_status_bar(session, status_cfg, Some("[Z]"));
+        let status = build_status_bar(session, cfg, Some("[Z]"));
 
         return ServerMsg::Render {
             panes,
@@ -1719,7 +1740,7 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
     }
 
     let popup_indicator = if win.popup.is_some() { Some("[POPUP]") } else { None };
-    let status = build_status_bar(session, status_cfg, popup_indicator);
+    let status = build_status_bar(session, cfg, popup_indicator);
 
     let border_data: Vec<(u16, u16, u16, bool)> = borders
         .iter()
@@ -1743,7 +1764,9 @@ fn build_render_msg_scrolled(session: &Session, cols: u16, total_rows: u16, scro
 }
 
 /// Build the styled status bar from the user's StatusBarConfig segments.
-fn build_status_bar(session: &Session, status_cfg: &vtx_core::lua_config::StatusBarConfig, extra: Option<&str>) -> StyledStatus {
+fn build_status_bar(session: &Session, cfg: &Config, extra: Option<&str>) -> StyledStatus {
+    let status_cfg = &cfg.status_bar;
+    let base = cfg.base_index;
     // A pending message (display-message, run-shell) replaces the bar.
     if let Some((text, until)) = &session.message
         && *until > std::time::Instant::now()
@@ -1765,9 +1788,9 @@ fn build_status_bar(session: &Session, status_cfg: &vtx_core::lua_config::Status
                     .enumerate()
                     .map(|(i, w)| {
                         if i == session.active_window {
-                            format!("{}:{}*", i, w.name)
+                            format!("{}:{}*", i + base, w.name)
                         } else {
-                            format!("{}:{}", i, w.name)
+                            format!("{}:{}", i + base, w.name)
                         }
                     })
                     .collect::<Vec<_>>()
@@ -1844,9 +1867,9 @@ fn build_status_bar(session: &Session, status_cfg: &vtx_core::lua_config::Status
         session.windows.iter().enumerate().map(|(i, w)| {
             let is_active = i == session.active_window;
             let label = if is_active {
-                format!(" {}:{}* ", i, w.name)
+                format!(" {}:{}* ", i + base, w.name)
             } else {
-                format!(" {}:{} ", i, w.name)
+                format!(" {}:{} ", i + base, w.name)
             };
             // Active tab gets the configured colors; inactive gets dimmed
             let (fg, bg) = if is_active {
@@ -2028,6 +2051,24 @@ fn reap_dead_panes(state: &mut ServerState) -> bool {
     true
 }
 
+/// Name automatically-named windows after their focused pane's foreground
+/// program (tmux's automatic-rename). Returns true if any name changed.
+fn refresh_window_names(state: &mut ServerState) -> bool {
+    let mut changed = false;
+    for session in state.sessions.values_mut() {
+        for win in session.windows.iter_mut().filter(|w| w.auto_name) {
+            if let Some(cmd) = win.panes.get(&win.focused_pane).and_then(|p| p.current_command())
+                && !cmd.is_empty()
+                && cmd != win.name
+            {
+                win.name = cmd;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Post finished `run-shell` results as status messages and clear expired
 /// messages. Returns true if any status bar changed.
 fn update_status_messages(state: &mut ServerState) -> bool {
@@ -2151,6 +2192,7 @@ mod tests {
         let mut session = Session::new(SessionId(1), "s".into(), p1);
         let p2 = crate::pane::Pane::spawn(PaneId(2), 40, 10, "/bin/cat").unwrap();
         session.windows.push(crate::session::Window {
+            auto_name: false,
             name: "two".into(),
             layout: vtx_layout::LayoutNode::single(PaneId(2)),
             panes: std::collections::HashMap::from([(PaneId(2), p2)]),
@@ -2164,5 +2206,31 @@ mod tests {
         assert_eq!(session.windows.len(), 1);
         assert_eq!(session.active_window, 0);
         assert_eq!(session.active_window().name, "two");
+    }
+
+    /// Automatically-named windows follow their focused pane's program;
+    /// explicitly named ones don't.
+    #[test]
+    fn windows_are_named_after_their_program() {
+        let mut state = ServerState::new(Config::default());
+        let pane = crate::pane::Pane::spawn(PaneId(1), 40, 10, "/bin/cat").unwrap();
+        let mut session = Session::new(SessionId(1), "s".into(), pane);
+        let p2 = crate::pane::Pane::spawn(PaneId(2), 40, 10, "/bin/cat").unwrap();
+        session.windows.push(crate::session::Window {
+            auto_name: false,
+            name: "mine".into(),
+            layout: vtx_layout::LayoutNode::single(PaneId(2)),
+            panes: std::collections::HashMap::from([(PaneId(2), p2)]),
+            focused_pane: PaneId(2),
+            zoomed_pane: None,
+            popup: None,
+            current_preset: None,
+        });
+        state.sessions.insert(SessionId(1), session);
+        assert!(refresh_window_names(&mut state));
+        let s = &state.sessions[&SessionId(1)];
+        assert_eq!(s.windows[0].name, "cat");
+        assert_eq!(s.windows[1].name, "mine");
+        assert!(!refresh_window_names(&mut state), "no change the second time");
     }
 }
